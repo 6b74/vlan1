@@ -22,6 +22,7 @@ Drop, paste or `load` a config. Click a finding and it opens beside the list wit
 | `sh drift` | What changed since the baseline |
 | `sh topo` | Links between the loaded devices, and where they disagree |
 | `sh rem`, `copy rem SW1 clipboard` | Fix commands for open findings |
+| `copy fix 3` | One finding's commands to the clipboard. Tier 2 copies commented out. |
 | `copy findings csv` or `json` | Export findings with review status |
 | `enable` / `disable` | Show secrets, with type 7 decoded, or mask them again |
 
