@@ -234,9 +234,10 @@ function findingRows(g, at) {
   rows.push(line(""), line(bright(f.kind === "lead" ? "Check: " : "Fix: "), f.remediation));
   const fixes = new Map(g.hits.map(h => E.fixLines(h, RULES.get(f.rule_id))).filter(Boolean).map(x => [x.text, x]));
   if (fixes.size) {
-    const [fix] = fixes.values();
+    const [fix] = fixes.values(), live = fix.tier === "safe" && !fix.text.includes("<redacted>");
     if (fix.tier === "safe") rows.push(R("ok", "Tier 1: safe to paste"));
     else rows.push(R("MEDIUM", "Tier 2: check first"), line(bright("CHECK: "), fix.check), line(bright("RISK: "), fix.risk));
+    rows.push(line(act("copy fix", `copy fix ${g.n}`), dim(live ? "" : "  copies commented out, with the check and risk")));
     rows.push(...fix.text.split("\n").map(t => R("paste", t)));
     if (fixes.size > 1) rows.push(line(dim(`and ${fixes.size - 1} more in `), link("the fix list", `show remediation ${g.device}`)));
   }
@@ -370,13 +371,36 @@ const copyFixes = need(async args => {
   const t = fixTarget(args);
   if (t.error) return t.error;
   const warn = S.enabled ? [R("HIGH", "% This text contains cleartext secrets.")] : [];
-  if (clip) {
-    try { await navigator.clipboard.writeText(t.text); return [R("ok", "Fixes copied. Read them before you paste them."), ...warn]; }
-    catch (e) { /* no clipboard here, so fall through to a file */ }
-  }
   const name = `vlan1-fixes${t.host ? "-" + t.host.replace(/[^\w.-]/g, "_") : ""}.txt`;
+  if (clip) return [await toClipboard(t.text, name, "Fixes copied. Read them before you paste them."), ...warn];
   save(name, "text/plain", t.text);
-  return [R("ok", `${clip ? "The clipboard is not available here, so this was saved as" : "Saved"} ${name}`), ...warn];
+  return [R("ok", `Saved ${name}`), ...warn];
+});
+async function toClipboard(text, name, done) {
+  try { await navigator.clipboard.writeText(text); return R("ok", done); }
+  catch (e) { save(name, "text/plain", text); return R("ok", `The clipboard is not available here, so this was saved as ${name}`); }
+}
+// One finding's commands, every affected block. Only tier 1 is live, same as the full fix list.
+const copyFix = need(async ([n]) => {
+  const g = pickGroup(n);
+  if (!g) return [err("% Usage: copy fix <number>")];
+  const fixes = [...new Map(g.hits.map(h => E.fixLines(h, RULES.get(g.f.rule_id))).filter(Boolean).map(x => [x.text, x])).values()];
+  if (!fixes.length) return [err(`% Finding ${g.n} has no command to copy. It needs a decision first.`)];
+  const live = fixes.every(x => x.tier === "safe" && !x.text.includes("<redacted>")), out = [`! ${g.device}: ${g.f.title} (${g.f.rule_id})`];
+  if (live) out.push("configure terminal", ...fixes.map(x => x.text), "end");
+  else {
+    let last = "";
+    for (const x of fixes) {
+      const head = `! CHECK: ${x.check}\n! RISK: ${x.risk}`;
+      if (head !== last) out.push(head);
+      last = head;
+      out.push(...x.text.split("\n").map(l => "! " + l));
+    }
+  }
+  const blocks = fixes.length > 1 ? ` (${fixes.length} blocks)` : "";
+  return [await toClipboard(out.join("\n") + "\n", `vlan1-fix-${g.n}.txt`, `Fix ${g.n} copied${blocks}.`),
+    ...(live ? [] : [R("MEDIUM", "% Tier 2: every line is commented out. Run the check, then remove the ! to use it.")]),
+    ...(S.enabled ? [R("HIGH", "% This text may contain cleartext secrets.")] : [])];
 });
 const FAMILY = [["tonk", "https://tonk.6b74.dev/"], ["intel", "https://intel.6b74.dev/"], ["purple", "https://purple.6b74.dev/"], ["detect", "https://detect.6b74.dev/"]];
 
@@ -428,6 +452,7 @@ const CMDS = [
   ["copy findings csv", "Download findings and review status as CSV", exporter("csv")],
   ["copy findings json", "Download findings and review status as JSON", exporter("json")],
   ["copy remediation", "Download the fixes, or add clipboard to copy them", copyFixes, { args: "[device] [clipboard]" }],
+  ["copy fix", "Copy one finding's commands to the clipboard", copyFix, { args: "<number>" }],
   ["close", "Close the open finding (or press Esc)", () => { S.side = null; redraw(); return []; }],
   ["enable", "Show secrets in cleartext", () => {
     if (S.enabled) return [];

@@ -11,6 +11,7 @@ body { display: flex; flex-direction: column; background: var(--bg); color: var(
 button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
 :focus-visible { outline: 2px solid var(--cable); outline-offset: 2px; }
 [hidden] { display: none !important; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 .panel { background: var(--panel); border-bottom: 3px solid var(--cable); padding: 8px 16px 6px; }
 .top { display: flex; align-items: baseline; gap: 4px 20px; flex-wrap: wrap; }
