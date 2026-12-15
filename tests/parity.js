@@ -9,6 +9,7 @@ const out = JSON.parse(fs.readFileSync(0, "utf8")).map(({ files, base, show }) =
     catch (e) { if (!(e instanceof E.InputError)) throw e; errors.push({ file: n, error: e.message }); return []; }
   });
   const cfgs = load(files), b = base && load(base);
-  return E.buildReport(cfgs, doc, b, errors, "ios_xe.json", show);
+  const rep = E.buildReport(cfgs, doc, b, errors, "ios_xe.json", show);
+  return { rep, fixes: E.renderFixes(rep, doc) };
 });
 process.stdout.write(JSON.stringify(out));
