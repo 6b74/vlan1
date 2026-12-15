@@ -1,0 +1,361 @@
+/* vlan1 audit engine, browser side. A straight port of audit.py: change one, change both.
+   tests/test_parity.py fails if the two ever disagree. No DOM, no network. */
+(function (root) {
+"use strict";
+
+const VERSION = "0.1.0";
+const SEVERITIES = ["CRITICAL", "HIGH", "MEDIUM", "LOW"];
+class InputError extends Error {}
+const cache = new Map();
+const rx = p => { if (!cache.has(p)) cache.set(p, new RegExp(p, "i")); return cache.get(p); };
+
+// ---- parsing ---------------------------------------------------------------
+class Line {
+  constructor(num, text, indent) { this.num = num; this.text = text; this.indent = indent; this.parent = null; this.children = []; }
+  path() { return (this.parent ? this.parent.path() : []).concat(this.text); }
+  key() { return JSON.stringify(this.path()); }
+  has(p) { return this.children.some(c => rx(p).test(c.text)); }
+}
+
+const UNSUPPORTED = [
+  ["IOS-XR", /^!! IOS XR|^RP\/\d+\//i],
+  ["NX-OS", /^feature (?!set)\S+|^vdc \S+ id \d|^!Command: show running/i],
+  ["ASA/FTD", /^:? ?(ASA|NGFW|FTD) Version|^: Saved/i],
+  ["JunOS", /^(system|interfaces) \{|^set (system|interfaces) /i],
+];
+const IOS_HINT = /^(hostname|interface|line (con|vty|aux)|ip (route|http|ssh|access-list)|router|snmp-server|enable (secret|password)|username|service|aaa|vlan|spanning-tree|logging|access-list) ?/i;
+const NOISE = /^(Building configuration|Current configuration|Using \d+ out of|ntp clock-period)/i;
+const BANNER = /^banner (?:motd|login|exec|incoming|prompt-timeout|slip-ppp)\s+(\^C|\S)(.*)$/i;
+
+function decode(bytes) {
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return [new TextDecoder("utf-16le").decode(bytes), null];
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return [new TextDecoder("utf-16be").decode(bytes), null];
+  if (bytes.includes(0)) throw new InputError("binary data, not a text config");
+  try { return [new TextDecoder("utf-8", { fatal: true }).decode(bytes), null]; }
+  catch (e) {
+    let s = "";
+    for (let i = 0; i < bytes.length; i += 8192) s += String.fromCharCode(...bytes.subarray(i, i + 8192));
+    return [s, "not valid UTF-8, read as latin-1"];
+  }
+}
+
+function expandTabs(s) {
+  if (!s.includes("\t")) return s;
+  let out = "";
+  for (const ch of s) out += ch === "\t" ? " ".repeat(8 - out.length % 8) : ch;
+  return out;
+}
+
+function parse(file, bytes, sha256) {
+  let [text, note] = decode(bytes);
+  const warnings = note ? [note] : [];
+  if (!text.trim()) throw new InputError("file is empty");
+  text = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\x03/g, "^C");
+  text = text.replace(/[ \t]*-+ ?More ?-+[ \t]*(?:\x08+[ \t]*\x08*)?/g, "");
+  text = text.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+  const src = text.split("\n");
+  for (const [platform, p] of UNSUPPORTED)
+    if (src.some(s => p.test(s))) throw new InputError(`looks like ${platform}; this ruleset only covers IOS and IOS-XE`);
+
+  const lines = [], stack = [];
+  let change = null, nvram = null, ended = false, i = 0;
+  while (i < src.length) {
+    const num = i + 1, raw = expandTabs(src[i]).trimEnd();
+    i++;
+    let stripped = raw.trim();
+    if (!stripped || NOISE.test(stripped)) continue;
+    if (stripped.startsWith("!")) {
+      const m = /^! (Last configuration change|NVRAM config last updated) at (.+)/.exec(stripped);
+      if (m) { if (m[1].startsWith("Last")) change = m[2]; else nvram = m[2]; }
+      continue;
+    }
+    if (raw === "end") { ended = true; break; }
+    const b = BANNER.exec(stripped);
+    if (b) {   // banner bodies are free text, never config
+      const delim = b[1];
+      if (!b[2].includes(delim)) {
+        let close = -1;
+        for (let j = i; j < src.length; j++) if (src[j].includes(delim)) { close = j; break; }
+        if (close < 0) warnings.push(`line ${num}: banner never closes, its text may be read as config`);
+        else i = close + 1;
+      }
+      stripped = stripped.split(delim)[0].trim();
+    }
+    const node = new Line(num, stripped, raw.length - raw.trimStart().length);
+    while (stack.length && stack[stack.length - 1].indent >= node.indent) stack.pop();
+    if (stack.length) { node.parent = stack[stack.length - 1]; node.parent.children.push(node); }
+    stack.push(node);
+    lines.push(node);
+  }
+  if (lines.filter(l => IOS_HINT.test(l.text)).length < 2) throw new InputError("not recognisable as an IOS/IOS-XE config");
+  if (lines.some(l => l.text.startsWith("interface ")) && !lines.some(l => l.parent))
+    throw new InputError("indentation is gone, so interface and line blocks cannot be read; re-export it");
+  if (!ended) warnings.push("no 'end' line, capture may be truncated; treat 'missing' findings with care");
+  const h = lines.find(l => /^hostname \S/.test(l.text));
+  const stem = file.split("/").pop().replace(/(.)\.[^.]*$/, "$1");
+  return { file, sha256: sha256 || null, hostname: h ? h.text.split(/\s+/)[1] : stem, lines, src, warnings,
+           last_change: change, nvram_saved: nvram, top: lines.filter(l => !l.parent) };
+}
+
+// ---- secrets ---------------------------------------------------------------
+const TV = "(?:(?<t>\\d{1,2})\\s+)?(?<v>\\S.*?)";
+const SECRET_PATTERNS = [
+  ["login", `^enable (?:password|secret)\\s+(?:level \\d+\\s+)?${TV}$`],
+  ["login", `^username (?<u>\\S+)\\s(?:.*\\s)?(?:password|secret)\\s+${TV}$`],
+  ["login", `^password\\s+${TV}$`],
+  ["community", "^snmp-server community (?<v>\\S+)"],
+  ["community", "^snmp-server host \\S+\\s+(?:vrf \\S+\\s+)?(?:(?:traps|informs)\\s+)?(?:version\\s+(?:1|2c)\\s+)?(?!(?:version|vrf|traps|informs)\\b)(?<v>\\S+)"],
+  ["key", `^(?:tacacs-server|radius-server)\\s(?:.*\\s)?key\\s+${TV}$`],
+  ["key", `^server-private\\s.*\\skey\\s+${TV}$`],
+  ["key", `^(?:server-)?key\\s+(?!chain\\b|config-key\\b|\\d+$)${TV}$`],
+  ["key", `^(?:key-string|pac key|ppp (?:chap|pap sent-username \\S+) password)\\s+${TV}$`],
+  ["key", `^ip ospf (?:message-digest-key \\d+ md5|authentication-key)\\s+${TV}$`],
+  ["key", `^area \\S+ virtual-link .*(?:message-digest-key \\d+ md5|authentication-key)\\s+${TV}$`],
+  ["key", `^neighbor \\S+ password\\s+${TV}$`],
+  ["key", `^(?:standby|vrrp|glbp)\\s(?:.*\\s)?authentication\\s+(?:md5 key-string|text)\\s+${TV}(?:\\s+timeout \\d+)?$`],
+  ["key", "^crypto isakmp key\\s+(?:(?<t>[06])\\s+)?(?<v>\\S+)\\s+(?:address|hostname)\\b"],
+  ["key", `^pre-shared-key\\s+(?:(?:local|remote)\\s+)?(?!address\\b|hostname\\b)${TV}$`],
+  ["key", `^pre-shared-key (?:address|hostname) .*?\\skey\\s+${TV}$`],
+  ["key", "^ntp authentication-key \\d+ \\S+\\s+(?<v>\\S+)(?:\\s+(?<t>\\d))?$"],
+  ["key", `^ip (?:ftp|http client) password\\s+${TV}$`],
+  ["key", `^wpa-psk (?:ascii|hex)\\s+${TV}$`],
+].map(([k, p]) => [k, new RegExp(p, "id")]);
+const FALLBACK = /^((?!(?:no|service|aaa|key chain|crypto key)\b).*?\b(?:password|passphrase|secret|key-string|pre-shared-key|psk|auth (?:md5|sha\S*)|priv (?:des|3des|aes)(?: \d+)?)\s+(?:\d\s+)?)\S.*$/i;
+const URL_CREDS = /(\w+:\/\/[^\s:\/@]+:)[^\s@]+@/g;
+const XLAT = "dsfd;kfoA,.iyewrkldJKDHSUBsgvca69834ncxv9873254k;fg87";
+
+function decodeType7(v) {
+  if (!/^\d\d(?:[0-9A-Fa-f]{2})+$/.test(v)) return null;
+  const seed = +v.slice(0, 2);
+  let out = "";
+  for (let n = 0; 2 + n * 2 < v.length; n++)
+    out += String.fromCharCode(parseInt(v.substr(2 + n * 2, 2), 16) ^ XLAT.charCodeAt((seed + n) % XLAT.length));
+  return out;
+}
+function matchSecret(text) {
+  for (const [kind, p] of SECRET_PATTERNS) { const m = p.exec(text); if (m) return [kind, m]; }
+  return null;
+}
+function secrets(cfg) {
+  const out = [];
+  for (const line of cfg.lines) {
+    const hit = matchSecret(line.text);
+    if (hit) out.push({ kind: hit[0], type: hit[1].groups.t || "0", value: hit[1].groups.v, line, user: hit[1].groups.u || "" });
+  }
+  return out;
+}
+const plaintext = s => s.type === "0" ? s.value : s.type === "7" ? decodeType7(s.value) : null;
+function redact(text) {
+  const hit = matchSecret(text);
+  if (hit) { const [a, b] = hit[1].indices.groups.v; return text.slice(0, a) + "<redacted>" + text.slice(b); }
+  return text.replace(FALLBACK, "$1<redacted>").replace(URL_CREDS, "$1<redacted>@");
+}
+
+// ---- rules -----------------------------------------------------------------
+const any = (lines, p) => lines.some(l => rx(p).test(l.text));
+const clauseTrue = (c, cfg, block) =>
+  (c.global || []).every(p => any(cfg.top, p)) && (c.any || []).every(p => any(cfg.lines, p))
+  && (c.child || []).every(p => block !== null && block.has(p));
+function applies(rule, cfg, block) {
+  if (block && block.text.startsWith("interface ") && block.has("^shutdown$")) return false;
+  return clauseTrue(rule.when || {}, cfg, block) && !(rule.unless || []).some(c => clauseTrue(c, cfg, block));
+}
+function finding(rule, device, file, ln, detail, evidence) {
+  return { rule_id: rule.rule_id, title: rule.title, kind: rule.kind, category: rule.category, severity: rule.severity,
+    mitre: rule.mitre, device, file, line: ln ? ln.num : null, parent: ln && ln.parent ? ln.parent.text : null,
+    evidence: evidence || (ln ? ln.text : "(not present in config)"), detail: detail || null,
+    remediation: rule.remediation, new: null };
+}
+function evaluate(cfg, doc) {
+  const out = [], found = secrets(cfg), known = new Set(doc.known_values.map(v => v.toLowerCase()));
+  const add = (rule, ln, detail) => out.push(finding(rule, cfg.hostname, cfg.file, ln, detail));
+  for (const rule of doc.rules) {
+    const check = rule.check_type;
+    if (check === "line") {
+      for (const ln of cfg.lines) {
+        if (rule.parent) { if (!(ln.parent && rx(rule.parent).test(ln.parent.text))) continue; }
+        else if (ln.parent && !rule.any_depth) continue;
+        if (rx(rule.pattern).test(ln.text) && applies(rule, cfg, ln.parent || ln)) add(rule, ln);
+      }
+    } else if (check === "missing") {
+      if (applies(rule, cfg, null) && !any(cfg.top, rule.pattern)) add(rule, null);
+    } else if (check === "child_missing") {
+      for (const ln of cfg.top)
+        if (rx(rule.parent).test(ln.text) && applies(rule, cfg, ln) && !ln.has(rule.pattern)) add(rule, ln);
+    } else if (check === "secret_type") {
+      for (const s of found)
+        if (rule.secret_kinds.includes(s.kind) && rule.secret_types.includes(s.type))
+          add(rule, s.line, s.type === "0" ? "cleartext" : `type ${s.type}`);
+    } else if (check === "secret_known") {
+      for (const s of found) {
+        const plain = plaintext(s);
+        if (plain === null) continue;
+        const how = s.type === "7" ? "type 7 value decodes to" : "value is", p = plain.toLowerCase();
+        if (known.has(p)) add(rule, s.line, `${how} a default or commonly guessed string`);
+        else if (p && (p === s.user.toLowerCase() || p === cfg.hostname.toLowerCase())) add(rule, s.line, `${how} the username or hostname`);
+      }
+    }
+  }
+  return out;
+}
+
+// ---- cross-device ----------------------------------------------------------
+function secretReuse(cfgs, rule) {
+  const seen = new Map();
+  for (const c of cfgs) for (const s of secrets(c)) {
+    const k = plaintext(s) || `${s.type}:${s.value}`;
+    if (!seen.has(k)) seen.set(k, []);
+    seen.get(k).push([c, s]);
+  }
+  const out = [];
+  for (const uses of seen.values()) {
+    const n = new Set(uses.map(([c]) => c.hostname)).size;
+    if (n > 1) out.push(finding(rule, "(fleet)", "", null,
+      uses.map(([c, s]) => `${c.hostname}:${s.line.num} (${s.kind})`).join(", "), `shared by ${n} devices`));
+  }
+  return out;
+}
+
+function ip(s) {
+  const p = s.split(".");
+  if (p.length !== 4 || p.some(o => !/^(0|[1-9]\d{0,2})$/.test(o) || +o > 255)) throw new RangeError(s);
+  return p.reduce((n, o) => n * 256 + +o, 0);
+}
+const ipStr = n => [24, 16, 8, 0].map(b => Math.floor(n / 2 ** b) % 256).join(".");
+function network(addr, mask) {
+  const a = ip(addr), m = ip(mask);
+  let len = -1;
+  for (let l = 0; l <= 32; l++) if (m === 2 ** 32 - 2 ** (32 - l)) len = l;
+  if (len < 0) for (let l = 0; l <= 32; l++) if (m === 2 ** (32 - l) - 1) len = l;
+  if (len < 0) throw new RangeError(mask);
+  const size = 2 ** (32 - len), lo = a - a % size;
+  return { lo, hi: lo + size - 1, len };
+}
+const vrfOf = intf => { for (const c of intf.children) { const m = /^(?:ip )?vrf forwarding (\S+)/.exec(c.text); if (m) return m[1]; } return ""; };
+const ROUTE = /^ip route (?:vrf (\S+) )?([\d.]+) ([\d.]+) (.+)$/i;
+
+function routingTable(cfg) {
+  const t = new Map();
+  const put = (vrf, r) => { if (!t.has(vrf)) t.set(vrf, []); t.get(vrf).push(r); };
+  for (const ln of cfg.lines) {
+    try {
+      let m = ROUTE.exec(ln.text);
+      if (m && !ln.parent) {
+        const w = m[4].split(/\s+/).filter(Boolean);
+        if (w.includes("global")) continue;
+        const hop = w.slice(0, 2).find(x => /^\d+(\.\d+){3}$/.test(x));
+        const after = hop ? w.slice(w.indexOf(hop) + 1) : w.slice(1);
+        put(m[1] || "", { net: network(m[2], m[3]), hop: hop ? ip(hop) : null, distance: /^\d+$/.test(after[0] || "") ? +after[0] : 1, line: ln });
+      }
+      m = /^ip address ([\d.]+) ([\d.]+)/.exec(ln.text);
+      if (m && ln.parent && !ln.parent.has("^shutdown$")) put(vrfOf(ln.parent), { net: network(m[1], m[2]), hop: null, distance: 0, line: ln });
+    } catch (e) {
+      if (!(e instanceof RangeError)) throw e;
+      cfg.warnings.push(`line ${ln.num}: unreadable address, ignored for loop analysis`);
+    }
+  }
+  return t;
+}
+function probeAddress(net, others) {
+  const inner = others.filter(n => n.len > net.len && n.lo >= net.lo && n.hi <= net.hi).sort((a, b) => a.lo - b.lo || a.len - b.len);
+  const edges = [net.hi, net.lo];
+  for (const n of inner) edges.push(n.hi + 1, n.lo - 1);
+  for (const e of edges) if (e >= net.lo && e <= net.hi && !inner.some(n => e >= n.lo && e <= n.hi)) return e;
+  return null;
+}
+function staticRouteLoops(cfgs, rule) {
+  const tables = new Map(cfgs.map(c => [c, routingTable(c)])), owner = new Map(), nets = new Map();
+  for (const [cfg, byVrf] of tables) {
+    for (const [vrf, routes] of byVrf) nets.set(vrf, (nets.get(vrf) || []).concat(routes.map(r => r.net)));
+    for (const ln of cfg.lines) {
+      const m = /^ip address ([\d.]+) [\d.]+/.exec(ln.text);
+      if (!(m && ln.parent && !ln.parent.has("^shutdown$"))) continue;
+      try { const k = vrfOf(ln.parent) + "|" + ip(m[1]); if (!owner.has(k)) owner.set(k, new Set()); owner.get(k).add(cfg); }
+      catch (e) { if (!(e instanceof RangeError)) throw e; }
+    }
+  }
+  const best = (cfg, vrf, dst) => {
+    const hits = (tables.get(cfg).get(vrf) || []).filter(r => dst >= r.net.lo && dst <= r.net.hi);
+    if (!hits.length) return [];
+    const len = Math.max(...hits.map(r => r.net.len)), dist = Math.min(...hits.filter(r => r.net.len === len).map(r => r.distance));
+    return hits.filter(r => r.net.len === len && r.distance === dist);
+  };
+  const loops = new Map();
+  const walk = (cfg, vrf, dst, trail, done) => {
+    for (const route of best(cfg, vrf, dst)) {
+      if (route.hop === null) continue;
+      const owners = owner.get(vrf + "|" + route.hop);
+      if (!owners || owners.size !== 1) continue;
+      const nxt = [...owners][0], steps = trail.concat([[cfg, route]]), at = steps.findIndex(([c]) => c === nxt);
+      if (at >= 0) {
+        const cycle = steps.slice(at), key = vrf + "|" + cycle.map(([c, r]) => `${c.file}:${r.line.num}`).sort().join();
+        if (!loops.has(key)) {
+          const [c0, r0] = cycle[0];
+          loops.set(key, finding(rule, c0.hostname, c0.file, r0.line,
+            cycle.map(([c]) => c.hostname).concat(nxt.hostname).join(" -> ") + ` for e.g. ${ipStr(dst)}` + (vrf ? ` in vrf ${vrf}` : "")
+            + ` [${cycle.map(([c, r]) => `${c.hostname}:${r.line.num} ${r.line.text}`).join("; ")}]`));
+        }
+      } else if (!done.has(nxt)) walk(nxt, vrf, dst, steps, done);
+    }
+    done.add(cfg);
+  };
+  for (const [cfg, byVrf] of tables) for (const [vrf, routes] of byVrf) for (const r of routes) {
+    if (r.hop === null) continue;
+    const dst = probeAddress(r.net, nets.get(vrf));
+    if (dst !== null) walk(cfg, vrf, dst, [], new Set());
+  }
+  return [...loops.values()];
+}
+
+// ---- baseline --------------------------------------------------------------
+function drift(oldC, newC) {
+  const a = new Map(oldC.lines.map(l => [l.key(), l])), b = new Map(newC.lines.map(l => [l.key(), l])), rows = [];
+  const row = (change, ln, parent) => ({ device: newC.hostname, change, line: ln.num, parent, text: ln.text });
+  for (const [sign, src, other] of [["removed", a, b], ["added", b, a]])
+    for (const [k, ln] of src) if (!other.has(k)) rows.push(row(sign, ln, ln.parent ? ln.parent.text : null));
+  for (const [k, ln] of b) if (/^ip(v6)? access-list /.test(ln.text) && a.has(k)) {
+    const was = a.get(k).children.map(c => c.text), now = ln.children.map(c => c.text);
+    if (was.join("\n") !== now.join("\n") && was.slice().sort().join("\n") === now.slice().sort().join("\n")) rows.push(row("reordered", ln, null));
+  }
+  return rows.sort((x, y) => x.line - y.line);
+}
+
+const cmp = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+function buildReport(cfgs, doc, base, errors, rulesFile, showSecrets) {
+  for (const c of cfgs) { c.parseWarnings = c.parseWarnings || c.warnings.slice(); c.warnings = c.parseWarnings.slice(); }
+  let findings = [];
+  const changes = base ? [] : null, names = cfgs.map(c => c.hostname);
+  for (const c of cfgs) {
+    const mine = evaluate(c, doc);
+    if (base) {
+      const old = base.find(b => b.hostname === c.hostname) || (cfgs.length === 1 && base.length === 1 ? base[0] : null);
+      if (!old) c.warnings.push("no baseline for this hostname, drift not checked");
+      else {
+        if (old.hostname !== c.hostname) c.warnings.push(`baseline hostname is ${old.hostname}, compared anyway`);
+        const id = f => JSON.stringify([f.rule_id, f.parent, f.evidence]), before = new Set(evaluate(old, doc).map(id));
+        for (const f of mine) f.new = !before.has(id(f));
+        changes.push(...drift(old, c));
+      }
+    }
+    findings.push(...mine);
+    if (names.filter(n => n === c.hostname).length > 1) c.warnings.push("hostname appears in more than one file; cross-device results may be wrong");
+  }
+  if (cfgs.length > 1) for (const rule of doc.rules) {
+    if (rule.check_type === "secret_reuse") findings.push(...secretReuse(cfgs, rule));
+    else if (rule.check_type === "static_route_loop") findings.push(...staticRouteLoops(cfgs, rule));
+  }
+  findings.sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity)
+    || cmp(a.device, b.device) || cmp(a.rule_id, b.rule_id) || (a.line || 0) - (b.line || 0));
+  if (!showSecrets) {
+    for (const f of findings) { f.evidence = redact(f.evidence); f.parent = f.parent && redact(f.parent); }
+    for (const r of changes || []) { r.text = redact(r.text); r.parent = r.parent && redact(r.parent); }
+  }
+  return { schema_version: 1, tool: `vlan1 ${VERSION}`, rules_file: rulesFile || "", attack_version: doc.attack_version,
+    secrets_shown: !!showSecrets,
+    devices: cfgs.map(({ hostname, file, sha256, last_change, nvram_saved, warnings }) => ({ hostname, file, sha256, last_change, nvram_saved, warnings })),
+    errors: errors || [], findings, drift: changes };
+}
+
+const api = { VERSION, SEVERITIES, InputError, parse, redact, buildReport };
+if (typeof module !== "undefined" && module.exports) module.exports = api; else root.Vlan1 = api;
+})(this);

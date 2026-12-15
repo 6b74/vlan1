@@ -1,0 +1,220 @@
+"""Run from the project root: python3 -m unittest -v tests.test_audit"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+import audit  # noqa: E402
+
+DOC = audit.load_rules(ROOT / "rules" / "ios_xe.json")
+HEAD, TAIL = "hostname T1\nversion 17.9\nip cef\nservice nagle\n", "end\n"
+
+
+def cfg(body, name="t.cfg", host=None):
+    text = HEAD + body + TAIL
+    return audit.parse(name, (text.replace("T1", host) if host else text).encode())
+
+
+def ids(body):
+    return {f.rule_id for f in audit.evaluate(cfg(body), DOC)}
+
+
+def route_loops(*bodies):
+    cfgs = [cfg(b, f"r{n}.cfg", f"R{n}") for n, b in enumerate(bodies, 1)]
+    rule = next(r for r in DOC["rules"] if r["check_type"] == "static_route_loop")
+    return audit.static_route_loops(cfgs, rule)
+
+
+def link(addr, *routes):
+    return f"interface Gi0/0\n ip address {addr} 255.255.255.252\n" + "".join(f"ip route {r}\n" for r in routes)
+
+
+ACCESS = "interface Gi1/0/1\n switchport mode access\n"
+TRUNK = "interface Gi1/0/1\n switchport mode trunk\n"
+# One config per rule that must trigger it. A rule nobody can trigger is a rule that does nothing.
+FIRES = {
+    "CRED-001": "enable password 7 0822455D0A16\n", "CRED-002": "username bob password Zx9-long\n",
+    "CRED-003": "enable secret 5 $1$aaaa$bbbbbbbbbbbb\n", "CRED-004": "tacacs server A\n key 7 0822455D0A16\n",
+    "CRED-006": "", "MGMT-001": "ip http server\n", "MGMT-002": "ip http secure-server\n",
+    "MGMT-003": "line vty 0 4\n transport input all\n", "MGMT-004": "line vty 5 15\n login\n",
+    "MGMT-005": "line vty 0 4\n transport input ssh\n", "MGMT-006": "line vty 0 4\n no login\n",
+    "MGMT-007": "line vty 0 4\n privilege level 15\n", "MGMT-008": "line con 0\n exec-timeout 0 0\n",
+    "MGMT-009": "", "MGMT-010": "snmp-server community abc view V RW 10\n",
+    "MGMT-011": "snmp-server community abc RO\n", "MGMT-012": ACCESS, "MGMT-013": "tftp-server flash:x\n",
+    "MGMT-014": "service tcp-small-servers\n", "L2-001": TRUNK, "L2-002": TRUNK,
+    "L2-003": "interface Gi1/0/1\n switchport mode dynamic auto\n", "L2-004": ACCESS, "L2-005": ACCESS,
+    "LOOP-001": "no spanning-tree vlan 10\n", "LOOP-002": ACCESS + " spanning-tree bpdufilter enable\n",
+    "LOOP-003": ACCESS, "LOOP-004": TRUNK + " spanning-tree portfast trunk\n",
+    "LOOP-005": TRUNK + " channel-group 1 mode on\n", "LOOP-006": TRUNK, "LOOP-007": ACCESS,
+    "LOOP-008": "router ospf 1\n redistribute eigrp 10 subnets\n",
+    "LOOP-009": "interface Tunnel1\n no ip split-horizon eigrp 10\n",
+    "LOG-001": "", "LOG-002": "no logging on\n", "LOG-003": "", "LOG-004": "", "LOG-005": "",
+    "HUNT-001": "username cisco_tac_admin privilege 15 secret 9 $9$x\n",
+    "HUNT-002": "username bob privilege 15 secret 9 $9$x\n",
+    "HUNT-003": "monitor session 1 type erspan-source\n", "HUNT-004": "interface Tunnel0\n ip address 10.1.1.1 255.255.255.0\n",
+    "HUNT-005": "iox\napp-hosting appid guestshell\n", "HUNT-006": "ip ssh port 2222 rotary 1\n",
+    "HUNT-007": "ip http secure-port 18443\n", "HUNT-008": "event manager applet X\n",
+    "HUNT-009": "boot system tftp://10.0.0.1/x.bin\n",
+    "HUNT-010": "ip access-list extended A\n 10 permit ip any any\n", "HUNT-011": "access-list 20 permit 10.0.0.1\n",
+    "HUNT-012": "ip nat inside source static 10.0.0.5 203.0.113.5\n",
+}
+
+
+class Rules(unittest.TestCase):
+    def test_every_rule_fires(self):
+        fleet = {"IOS-CRED-005", "IOS-LOOP-010"}   # covered in Fleet below
+        self.assertEqual({"IOS-" + k for k in FIRES} | fleet, {r["rule_id"] for r in DOC["rules"]})
+        for rid, body in FIRES.items():
+            with self.subTest(rid):
+                self.assertIn("IOS-" + rid, ids(body))
+
+    def test_hardened_config_has_no_misconfigs(self):
+        c = audit.parse("h", (ROOT / "tests" / "hardened.cfg").read_bytes())
+        self.assertEqual([(f.rule_id, f.evidence) for f in audit.evaluate(c, DOC) if f.kind == "misconfig"], [])
+
+    def test_global_bpduguard_only_covers_portfast_ports(self):
+        g = "spanning-tree portfast bpduguard default\n"
+        self.assertIn("IOS-LOOP-003", ids(g + ACCESS))
+        self.assertNotIn("IOS-LOOP-003", ids(g + ACCESS + " spanning-tree portfast\n"))
+
+    def test_bad_rules_rejected(self):
+        good = {"rule_id": "X", "title": "t", "kind": "lead", "category": "c", "severity": "LOW", "mitre": [],
+                "check_type": "line", "pattern": "^x", "remediation": "r"}
+        for change in ({"pattern": "("}, {"severity": "BAD"}, {"patern": "x"}, {"pattern": r"^\s+x"},
+                       {"check_type": "nope"}, {"mitre": ["1234"]}):
+            with self.subTest(change), tempfile.TemporaryDirectory() as d:
+                p = Path(d) / "r.json"
+                p.write_text(json.dumps({"rules": [{**good, **change}]}))
+                self.assertRaises(ValueError, audit.load_rules, p)
+
+
+class Parsing(unittest.TestCase):
+    def test_banner_text_is_not_config(self):
+        for b in ("banner motd ^C\nip http server\n^C\n", "banner motd #\nip http server\n#\n", "banner motd # ip http server #\n"):
+            self.assertNotIn("IOS-MGMT-001", ids(b))
+            self.assertIn("IOS-MGMT-001", ids(b + "ip http server\n"))
+
+    def test_unclosed_banner_does_not_hide_the_rest(self):
+        self.assertIn("IOS-MGMT-001", ids("banner motd ^C\nhello\nip http server\n"))
+
+    def test_encodings_and_terminal_junk(self):
+        base = HEAD + "ip http server\n" + TAIL
+        for raw in (base.replace("\n", "\r\n").encode(), base.encode("utf-16"), b"\xef\xbb\xbf" + base.encode(),
+                    base.encode() + b"\xe9",
+                    base.replace("ip http", " --More-- \x08\x08\x08\x08\x08\x08\x08\x08\x08        \x08\x08\x08\x08\x08\x08\x08\x08\x08ip http").encode()):
+            c = audit.parse("x", raw)
+            self.assertIn("IOS-MGMT-001", {f.rule_id for f in audit.evaluate(c, DOC)})
+
+    def test_refuses_what_it_cannot_audit(self):
+        for raw in (b"", b"hello\n", b"a\x00b", b"!! IOS XR Configuration 7.5\nhostname x\ninterface y\n",
+                    b"hostname n\nfeature telnet\nvlan 1\n",
+                    b"hostname a\ninterface Gi1/0/1\nswitchport mode access\nend\n"):
+            with self.subTest(raw):
+                self.assertRaises(audit.InputError, audit.parse, "x", raw)
+
+    def test_truncated_capture_warns(self):
+        self.assertTrue(any("truncated" in w for w in audit.parse("x", HEAD.encode()).warnings))
+
+
+class Secrets(unittest.TestCase):
+    S = "Zq7SecretZq7"
+
+    def test_type7(self):
+        self.assertEqual(audit.decode_type7("0822455D0A16"), "cisco")
+        self.assertIsNone(audit.decode_type7("nothex"))
+
+    def test_nothing_leaks(self):
+        s = self.S
+        lines = [f"enable password {s}", f"enable secret level 5 0 {s}", f"username a privilege 15 password 0 {s}",
+                 f"username a password {s} with spaces", f"snmp-server community {s} RO 5", f"snmp-server host 10.1.1.1 {s}",
+                 f"snmp-server host 10.1.1.1 vrf M version 2c {s} udp-port 99", f"snmp-server host 10.1.1.1 traps version 2c {s}",
+                 f"tacacs-server host 10.1.1.1 key 7 {s}", f"radius-server key {s}", f"key {s}", f"key-string 0 {s}",
+                 f"server-private 10.1.1.1 timeout 5 key {s}", f"ip ospf message-digest-key 1 md5 {s}",
+                 f"ip ospf authentication-key {s}", f"neighbor 10.1.1.1 password 7 {s}", f"standby 1 authentication md5 key-string {s}",
+                 f"crypto isakmp key {s} address 0.0.0.0", f"pre-shared-key local {s}", f"pre-shared-key {s}",
+                 f"pre-shared-key address 10.0.0.1 255.255.255.0 key {s}",
+                 f"ntp authentication-key 1 md5 {s} 7", f"ip ftp password {s}", f"ppp chap password 0 {s}", f"area 0 virtual-link 1.1.1.1 authentication-key {s}",
+                 f"snmp-server user u g v3 auth sha {s} priv aes 128 {s}", f"boot network ftp://u:{s}@10.0.0.1/x", f"some new thing password {s}"]
+        for ln in lines:
+            with self.subTest(ln):
+                self.assertNotIn(s, audit.redact(ln))
+        a, b = cfg("".join(ln + "\n" for ln in lines)), cfg("")
+        for fmt in (json.dumps, audit.render_text, audit.render_csv):
+            self.assertNotIn(s, fmt(audit.build_report([a], DOC, [b])))
+            self.assertNotIn(s, fmt(audit.build_report([b], DOC, [a])))
+
+    def test_redaction_leaves_ordinary_lines_alone(self):
+        for ln in ("service password-encryption", "key chain OSPF", "key 1", "aaa authentication login default group tacacs+ local",
+                   "snmp-server host 10.1.1.1 version 3 priv bob", "no ip http server", "login local"):
+            self.assertEqual(audit.redact(ln), ln)
+
+
+class Fleet(unittest.TestCase):
+    def test_default_vs_aggregate_loop(self):
+        a = link("10.0.0.1", "10.0.0.0 255.0.0.0 10.0.0.2")
+        b = link("10.0.0.2", "0.0.0.0 0.0.0.0 10.0.0.1")
+        self.assertEqual(len(route_loops(a, b)), 1)
+        self.assertEqual(route_loops(a, b + "ip route 10.0.0.0 255.0.0.0 Null0\n"), [])
+
+    def test_three_router_loop_and_floating_static(self):
+        def r(a, b, route):
+            return (f"interface Gi0/0\n ip address {a} 255.255.255.252\ninterface Gi0/1\n ip address {b} 255.255.255.252\n"
+                    f"ip route {route}\n")
+        dst = "172.16.0.0 255.255.0.0 "
+        ring = [r("10.0.12.1", "10.0.13.1", dst + "10.0.12.2"), r("10.0.12.2", "10.0.23.1", dst + "10.0.23.2"),
+                r("10.0.23.2", "10.0.13.2", dst + "10.0.13.1")]
+        self.assertEqual(len(route_loops(*ring)), 1)
+        ring[2] = r("10.0.23.2", "10.0.13.2", dst + "10.0.13.1 250") + f"ip route {dst}Null0\n"
+        self.assertEqual(route_loops(*ring), [])
+
+    def test_vrfs_kept_apart(self):
+        a = link("10.0.0.1", "vrf RED 10.0.0.0 255.0.0.0 10.0.0.2")
+        self.assertEqual(route_loops(a, link("10.0.0.2", "0.0.0.0 0.0.0.0 10.0.0.1")), [])
+
+    def test_secret_reuse_sees_through_type7(self):
+        a, b = cfg("enable password cisco\n", "a", "A"), cfg("enable password 7 0822455D0A16\n", "b", "B")
+        rep = audit.build_report([a, b], DOC)
+        hits = [f for f in rep["findings"] if f["rule_id"] == "IOS-CRED-005"]
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["detail"], "A:5 (login), B:5 (login)")   # locations must survive redaction
+
+
+class Baseline(unittest.TestCase):
+    def test_drift_marks_new(self):
+        old, new = cfg("ip http server\n"), cfg("ip http server\nip ssh port 2222 rotary 1\n")
+        rep = audit.build_report([new], DOC, [old])
+        self.assertEqual([(r["change"], r["text"]) for r in rep["drift"]], [("added", "ip ssh port 2222 rotary 1")])
+        new_by_id = {f["rule_id"]: f["new"] for f in rep["findings"]}
+        self.assertTrue(new_by_id["IOS-HUNT-006"])
+        self.assertFalse(new_by_id["IOS-MGMT-001"])
+
+    def test_acl_reorder(self):
+        a = "ip access-list extended A\n deny ip host 1.1.1.1 any\n permit ip any any\n"
+        b = "ip access-list extended A\n permit ip any any\n deny ip host 1.1.1.1 any\n"
+        self.assertEqual([r["change"] for r in audit.drift(cfg(a), cfg(b))], ["reordered"])
+
+
+class Cli(unittest.TestCase):
+    def run_cli(self, *args):
+        return subprocess.run([sys.executable, str(ROOT / "audit.py"), *map(str, args)], capture_output=True, text=True)
+
+    def test_exit_codes_and_output_mode(self):
+        sample = ROOT / "samples" / "sample_router.cfg"
+        self.assertEqual(self.run_cli(sample).returncode, 0)
+        self.assertEqual(self.run_cli(sample, "--fail-on", "high").returncode, 1)
+        self.assertEqual(self.run_cli(ROOT / "nope.cfg").returncode, 2)
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "o.json"
+            self.run_cli(sample, "-f", "json", "-o", out)
+            self.assertEqual(json.loads(out.read_text())["schema_version"], 1)
+            if os.name == "posix":
+                self.assertEqual(out.stat().st_mode & 0o777, 0o600)
+
+
+if __name__ == "__main__":
+    unittest.main()

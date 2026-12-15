@@ -1,0 +1,83 @@
+# vlan1
+
+Where every port ends up when nobody is paying attention.
+
+Offline auditor for Cisco IOS and IOS-XE running-configs. It finds weak and default credentials, exposed management, loop risks, logging gaps, and config changes worth hunting. It reads files only and never connects to a device.
+
+There are two ways in, with the same rules and the same answers:
+
+- **The terminal** (`index.html`): a web page that behaves like a switch console. Host it or open it straight from disk. Configs stay in the tab, and the page's security policy blocks all network requests.
+- **The CLI** (`audit.py`): Python 3.9+ and nothing else, so it runs on a stock RHEL 9 box with no internet.
+
+## Terminal
+
+Drop, paste or `load` a config. Every command can be shortened the IOS way, `?` helps, Tab completes, and every blue item is clickable.
+
+| Command | Does |
+|---|---|
+| `load`, `load baseline`, `load sample` | Bring in configs |
+| `sh fin`, `sh fin high`, `sh fin 3` | List, filter or open findings |
+| `no finding 3 approved by KT` | Mark reviewed, with a reason. Reopens itself if the evidence changes. |
+| `sh run` | The config with findings marked in place |
+| `sh drift` | What changed since the baseline |
+| `copy findings csv` or `json` | Export findings with review status |
+| `enable` / `disable` | Show or mask secrets |
+
+Output can be filtered with `| include`, `exclude`, `begin`, `section` and `count`. Nothing is saved, so export before closing the tab.
+
+## CLI
+
+```
+python3 audit.py samples/sample_router.cfg                  # one device
+python3 audit.py configs/ -f json -o out/audit.json         # folder, adds cross-device checks
+python3 audit.py configs/ --baseline baselines/             # what changed since known-good
+python3 audit.py samples/fleet --baseline samples/baseline  # demo of everything
+```
+
+| Option | Does |
+|---|---|
+| `-f text\|json\|csv` | Report format. Default is text. |
+| `-b, --baseline` | Known-good file or folder, matched by hostname. New findings are marked `NEW`. |
+| `--min-severity` | Hide anything lower. |
+| `--fail-on` | Exit 1 if a misconfiguration is this severe or worse. |
+| `--show-secrets` | Turn off masking. |
+
+Exit codes: 0 finished, 1 `--fail-on` was hit, 2 something could not be audited.
+
+Capture with `terminal length 0`, then `show running-config`, through to the `end` line.
+
+## Reading the results
+
+- **Misconfiguration**: wrong as written.
+- **Lead**: normal on some networks. Check it against what you expect. It is not a verdict.
+
+## Limits
+
+- A config shows intent, not state. Loop findings are risks, not proof of a live loop. Confirm with `show spanning-tree` and `show ip route`.
+- The static route check sees IPv4 connected and static routes only, not OSPF, EIGRP or BGP, and it needs the config of every router in the loop.
+- IOS hides many defaults, and they vary by release. Rules that depend on a hidden default are leads.
+- Types 5, 8 and 9 are hashes, so they are not checked against the default password list.
+- NX-OS, IOS-XR, ASA and JunOS are detected and refused, not half-audited.
+- Masking covers known secret syntax plus a general fallback. Secrets typed into descriptions are not caught, so handle reports as sensitive.
+
+## Adding a rule
+
+Rules live in `rules/ios_xe.json`. Patterns are case-insensitive and match text with the indentation already removed.
+
+| check_type | Fires when |
+|---|---|
+| `line` | A line matches `pattern`. Add `parent` for lines inside a block, or `any_depth`. |
+| `missing` | No top-level line matches `pattern`. |
+| `child_missing` | A block matching `parent` has no line matching `pattern`. Shut interfaces are skipped. |
+| `secret_type` | A secret of the listed kind is stored as one of the listed types. |
+
+`when` limits where a rule applies and `unless` suppresses it. Both take `global`, `child` and `any` pattern lists. Add a triggering config to `FIRES` in the tests; the suite fails if a rule has none.
+
+```
+python3 tools/build-data.py               # after any change to rules/ or samples/
+python3 -m unittest discover -s tests
+```
+
+`engine.js` is a port of the engine in `audit.py`. Change one, change both. `tests/test_parity.py` runs both over 400+ configs and fails on any difference (needs Node 18+).
+
+ATT&CK IDs were checked against Enterprise v20.1. An empty `mitre` list means a resilience issue with no honest technique mapping.

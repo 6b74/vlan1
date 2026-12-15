@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+# real configs and reports never go in the repo
+/configs/
+/baselines/
+/out/
+vlan1-findings.*

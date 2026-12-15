@@ -1,0 +1,718 @@
+#!/usr/bin/env python3
+"""vlan1: offline auditor for Cisco IOS / IOS-XE running-configs.
+
+Standard library only, Python 3.9+. Reads files, never touches a device.
+
+  audit.py sw1.cfg                          one device, text report
+  audit.py configs/ -f json -o out.json     whole folder, plus cross-device checks
+  audit.py configs/ --baseline known_good/  what changed since the last good copy
+
+Exit codes: 0 finished, 1 finding at or above --fail-on, 2 an input could not be audited.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import io
+import ipaddress
+import json
+import os
+import re
+import sys
+from collections import defaultdict
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Iterator, Optional
+
+VERSION = "0.1.0"
+SEVERITIES = ["CRITICAL", "HIGH", "MEDIUM", "LOW"]
+CONFIG_SUFFIXES = {".cfg", ".txt", ".conf", ".config", ".log"}
+
+
+class InputError(Exception):
+    """The file cannot be audited. Never silently treated as a clean device."""
+
+
+def rx(pattern: str) -> re.Pattern[str]:
+    return re.compile(pattern, re.IGNORECASE)
+
+
+# --------------------------------------------------------------------------
+# Parsing
+# --------------------------------------------------------------------------
+
+@dataclass(eq=False)
+class Line:
+    num: int
+    text: str
+    indent: int = 0
+    parent: Optional["Line"] = None
+    children: list["Line"] = field(default_factory=list)
+
+    def path(self) -> tuple[str, ...]:
+        return (self.parent.path() if self.parent else ()) + (self.text,)
+
+    def has(self, pattern: str) -> bool:
+        return any(re.search(pattern, c.text, re.I) for c in self.children)
+
+
+@dataclass(eq=False)
+class Config:
+    file: str
+    sha256: str
+    hostname: str
+    lines: list[Line]
+    warnings: list[str] = field(default_factory=list)
+    last_change: Optional[str] = None
+    nvram_saved: Optional[str] = None
+
+    @property
+    def top(self) -> list[Line]:
+        return [ln for ln in self.lines if ln.parent is None]
+
+
+UNSUPPORTED = [
+    ("IOS-XR", rx(r"^!! IOS XR|^RP/\d+/")),
+    ("NX-OS", rx(r"^feature (?!set)\S+|^vdc \S+ id \d|^!Command: show running")),
+    ("ASA/FTD", rx(r"^:? ?(ASA|NGFW|FTD) Version|^: Saved")),
+    ("JunOS", rx(r"^(system|interfaces) \{|^set (system|interfaces) ")),
+]
+IOS_HINT = rx(
+    r"^(hostname|interface|line (con|vty|aux)|ip (route|http|ssh|access-list)|router|"
+    r"snmp-server|enable (secret|password)|username|service|aaa|vlan|spanning-tree|logging|access-list) ?"
+)
+NOISE = rx(r"^(Building configuration|Current configuration|Using \d+ out of|ntp clock-period)")
+BANNER = rx(r"^banner (?:motd|login|exec|incoming|prompt-timeout|slip-ppp)\s+(\^C|\S)(.*)$")
+
+
+def decode(raw: bytes) -> tuple[str, Optional[str]]:
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", "replace"), None
+    if b"\x00" in raw:
+        raise InputError("binary data, not a text config")
+    try:
+        return raw.decode("utf-8-sig"), None
+    except UnicodeDecodeError:
+        return raw.decode("latin-1"), "not valid UTF-8, read as latin-1"
+
+
+def parse(name: str, raw: bytes) -> Config:
+    text, note = decode(raw)
+    warnings = [note] if note else []
+    if not text.strip():
+        raise InputError("file is empty")
+
+    # Terminal captures: drop pager prompts, then any control byte except tab. This also
+    # stops a hostile config from driving the analyst's terminal with escape codes.
+    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\x03", "^C")
+    text = re.sub(r"[ \t]*-+ ?More ?-+[ \t]*(?:\x08+[ \t]*\x08*)?", "", text)
+    text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", text)
+    src = text.split("\n")
+
+    for platform, pattern in UNSUPPORTED:
+        if any(pattern.search(s) for s in src):
+            raise InputError(f"looks like {platform}; this ruleset only covers IOS and IOS-XE")
+
+    lines: list[Line] = []
+    stack: list[Line] = []
+    meta: dict[str, str] = {}
+    ended = False
+    i = 0
+    while i < len(src):
+        num, rawline = i + 1, src[i].expandtabs().rstrip()
+        i += 1
+        stripped = rawline.strip()
+        if not stripped or NOISE.search(stripped):
+            continue
+        if stripped.startswith("!"):
+            m = re.match(r"! (Last configuration change|NVRAM config last updated) at (.+)", stripped)
+            if m:
+                meta["change" if m[1].startswith("Last") else "nvram"] = m[2]
+            continue
+        if rawline == "end":
+            ended = True
+            break
+
+        banner = BANNER.match(stripped)
+        if banner:
+            # Banner bodies are free text. They must never be matched as config.
+            delim, rest = banner[1], banner[2]
+            if delim not in rest:
+                close = next((j for j in range(i, len(src)) if delim in src[j]), None)
+                if close is None:
+                    warnings.append(f"line {num}: banner never closes, its text may be read as config")
+                else:
+                    i = close + 1
+            stripped = stripped.split(delim)[0].strip()
+
+        node = Line(num, stripped, len(rawline) - len(rawline.lstrip()))
+        while stack and stack[-1].indent >= node.indent:
+            stack.pop()
+        if stack:
+            node.parent = stack[-1]
+            stack[-1].children.append(node)
+        stack.append(node)
+        lines.append(node)
+
+    if sum(bool(IOS_HINT.match(ln.text)) for ln in lines) < 2:
+        raise InputError("not recognisable as an IOS/IOS-XE config")
+    if any(ln.text.startswith("interface ") for ln in lines) and not any(ln.parent for ln in lines):
+        raise InputError("indentation is gone, so interface and line blocks cannot be read; re-export it")
+    if not ended:
+        warnings.append("no 'end' line, capture may be truncated; treat 'missing' findings with care")
+
+    host = next((ln.text.split()[1] for ln in lines if re.match(r"hostname \S", ln.text)), None)
+    return Config(name, hashlib.sha256(raw).hexdigest(), host or Path(name).stem, lines, warnings,
+                  meta.get("change"), meta.get("nvram"))
+
+
+# --------------------------------------------------------------------------
+# Secrets: one extractor feeds type checks, default checks, reuse and redaction
+# --------------------------------------------------------------------------
+
+@dataclass
+class Secret:
+    kind: str            # login | key | community
+    type: str            # "0" covers untyped, i.e. cleartext
+    value: str
+    line: Line
+    user: Optional[str] = None
+
+
+_TV = r"(?:(?P<t>\d{1,2})\s+)?(?P<v>\S.*?)"
+SECRET_PATTERNS = [(k, rx(p)) for k, p in [
+    ("login", rf"^enable (?:password|secret)\s+(?:level \d+\s+)?{_TV}$"),
+    ("login", rf"^username (?P<u>\S+)\s(?:.*\s)?(?:password|secret)\s+{_TV}$"),
+    ("login", rf"^password\s+{_TV}$"),
+    ("community", r"^snmp-server community (?P<v>\S+)"),
+    ("community", r"^snmp-server host \S+\s+(?:vrf \S+\s+)?(?:(?:traps|informs)\s+)?"
+                  r"(?:version\s+(?:1|2c)\s+)?(?!(?:version|vrf|traps|informs)\b)(?P<v>\S+)"),
+    ("key", rf"^(?:tacacs-server|radius-server)\s(?:.*\s)?key\s+{_TV}$"),
+    ("key", rf"^server-private\s.*\skey\s+{_TV}$"),
+    ("key", rf"^(?:server-)?key\s+(?!chain\b|config-key\b|\d+$){_TV}$"),
+    ("key", rf"^(?:key-string|pac key|ppp (?:chap|pap sent-username \S+) password)\s+{_TV}$"),
+    ("key", rf"^ip ospf (?:message-digest-key \d+ md5|authentication-key)\s+{_TV}$"),
+    ("key", rf"^area \S+ virtual-link .*(?:message-digest-key \d+ md5|authentication-key)\s+{_TV}$"),
+    ("key", rf"^neighbor \S+ password\s+{_TV}$"),
+    ("key", rf"^(?:standby|vrrp|glbp)\s(?:.*\s)?authentication\s+(?:md5 key-string|text)\s+{_TV}(?:\s+timeout \d+)?$"),
+    ("key", r"^crypto isakmp key\s+(?:(?P<t>[06])\s+)?(?P<v>\S+)\s+(?:address|hostname)\b"),
+    ("key", rf"^pre-shared-key\s+(?:(?:local|remote)\s+)?(?!address\b|hostname\b){_TV}$"),
+    ("key", rf"^pre-shared-key (?:address|hostname) .*?\skey\s+{_TV}$"),
+    ("key", r"^ntp authentication-key \d+ \S+\s+(?P<v>\S+)(?:\s+(?P<t>\d))?$"),
+    ("key", rf"^ip (?:ftp|http client) password\s+{_TV}$"),
+    ("key", rf"^wpa-psk (?:ascii|hex)\s+{_TV}$"),
+]]
+# Anything the extractor does not know but that still smells like a secret gets masked too.
+FALLBACK = rx(r"^(?P<pre>(?!(?:no|service|aaa|key chain|crypto key)\b).*?\b(?:password|passphrase|secret|"
+              r"key-string|pre-shared-key|psk|auth (?:md5|sha\S*)|priv (?:des|3des|aes)(?: \d+)?)\s+(?:\d\s+)?)\S.*$")
+URL_CREDS = re.compile(r"(\w+://[^\s:/@]+:)[^\s@]+@")
+
+_XLAT = b"dsfd;kfoA,.iyewrkldJKDHSUBsgvca69834ncxv9873254k;fg87"
+
+
+def decode_type7(value: str) -> Optional[str]:
+    """Type 7 is obfuscation with a published fixed key, not encryption."""
+    if not re.fullmatch(r"\d\d(?:[0-9A-Fa-f]{2})+", value):
+        return None
+    seed = int(value[:2])
+    data = bytes.fromhex(value[2:])
+    return bytes(b ^ _XLAT[(seed + n) % len(_XLAT)] for n, b in enumerate(data)).decode("latin-1")
+
+
+def match_secret(text: str) -> Optional[tuple[str, re.Match[str]]]:
+    for kind, pattern in SECRET_PATTERNS:
+        m = pattern.match(text)
+        if m:
+            return kind, m
+    return None
+
+
+def secrets(cfg: Config) -> Iterator[Secret]:
+    for ln in cfg.lines:
+        hit = match_secret(ln.text)
+        if hit:
+            g = hit[1].groupdict()
+            yield Secret(hit[0], g.get("t") or "0", g["v"], ln, g.get("u"))
+
+
+def plaintext(s: Secret) -> Optional[str]:
+    return s.value if s.type == "0" else decode_type7(s.value) if s.type == "7" else None
+
+
+def redact(text: str) -> str:
+    hit = match_secret(text)
+    if hit:
+        start, end = hit[1].span("v")
+        return text[:start] + "<redacted>" + text[end:]
+    return URL_CREDS.sub(r"\1<redacted>@", FALLBACK.sub(r"\g<pre><redacted>", text))
+
+
+# --------------------------------------------------------------------------
+# Rules
+# --------------------------------------------------------------------------
+
+@dataclass
+class Finding:
+    rule_id: str
+    title: str
+    kind: str            # misconfig = wrong as written, lead = needs an analyst
+    category: str
+    severity: str
+    mitre: list[str]
+    device: str
+    file: str
+    line: Optional[int]
+    parent: Optional[str]
+    evidence: str
+    detail: Optional[str]
+    remediation: str
+    new: Optional[bool] = None   # set only when a baseline was supplied
+
+
+COMMON = {"rule_id", "title", "kind", "category", "severity", "mitre", "check_type", "remediation", "when", "unless"}
+CHECKS = {   # check_type: (required keys, optional keys)
+    "line": ({"pattern"}, {"parent", "any_depth"}),
+    "missing": ({"pattern"}, set()),
+    "child_missing": ({"parent", "pattern"}, set()),
+    "secret_type": ({"secret_kinds", "secret_types"}, set()),
+    "secret_known": (set(), set()),
+    "secret_reuse": (set(), set()),
+    "static_route_loop": (set(), set()),
+}
+
+
+def load_rules(path: Path) -> dict[str, Any]:
+    """Validate up front. A typo in a rule must fail loudly, not quietly never match."""
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    errors: list[str] = []
+    seen: set[str] = set()
+    for n, r in enumerate(doc["rules"]):
+        rid = r.get("rule_id", f"rule #{n}")
+        if rid in seen:
+            errors.append(f"{rid}: duplicate rule_id")
+        seen.add(rid)
+        if r.get("check_type") not in CHECKS:
+            errors.append(f"{rid}: unknown check_type {r.get('check_type')!r}")
+            continue
+        need, optional = CHECKS[r["check_type"]]
+        missing = (COMMON - {"when", "unless"} | need) - r.keys()
+        extra = r.keys() - COMMON - need - optional
+        if missing:
+            errors.append(f"{rid}: missing {sorted(missing)}")
+        if extra:
+            errors.append(f"{rid}: unknown keys {sorted(extra)}")
+        if r.get("severity") not in SEVERITIES:
+            errors.append(f"{rid}: bad severity {r.get('severity')!r}")
+        if r.get("kind") not in ("misconfig", "lead"):
+            errors.append(f"{rid}: kind must be misconfig or lead")
+        errors += [f"{rid}: bad ATT&CK ID {t}" for t in r.get("mitre", []) if not re.fullmatch(r"T\d{4}(\.\d{3})?", t)]
+        pats = [r[k] for k in ("pattern", "parent") if k in r]
+        for clause in [r.get("when", {})] + r.get("unless", []):
+            if clause.keys() - {"global", "child", "any"}:
+                errors.append(f"{rid}: unknown clause keys {sorted(clause)}")
+            pats += [p for group in clause.values() for p in group]
+        for p in pats:
+            if p.startswith(r"^\s"):
+                errors.append(f"{rid}: {p!r} expects leading whitespace, but text is matched already stripped")
+            try:
+                re.compile(p)
+            except re.error as e:
+                errors.append(f"{rid}: {p!r}: {e}")
+    if errors:
+        raise ValueError("invalid rules file:\n  " + "\n  ".join(errors))
+    return doc
+
+
+def clause_true(clause: dict[str, list[str]], cfg: Config, block: Optional[Line]) -> bool:
+    """Every pattern must match: global = top level, child = same block, any = anywhere."""
+    return (all(any(re.search(p, ln.text, re.I) for ln in cfg.top) for p in clause.get("global", []))
+            and all(any(re.search(p, ln.text, re.I) for ln in cfg.lines) for p in clause.get("any", []))
+            and all(block is not None and block.has(p) for p in clause.get("child", [])))
+
+
+def applies(rule: dict[str, Any], cfg: Config, block: Optional[Line]) -> bool:
+    if block is not None and block.text.startswith("interface ") and block.has(r"^shutdown$"):
+        return False
+    return (clause_true(rule.get("when", {}), cfg, block)
+            and not any(clause_true(c, cfg, block) for c in rule.get("unless", [])))
+
+
+def evaluate(cfg: Config, doc: dict[str, Any]) -> list[Finding]:
+    out: list[Finding] = []
+    found = list(secrets(cfg))
+    known = {v.casefold() for v in doc["known_values"]}
+
+    def add(rule: dict[str, Any], ln: Optional[Line], detail: Optional[str] = None) -> None:
+        out.append(make_finding(rule, cfg.hostname, cfg.file, ln, detail))
+
+    for rule in doc["rules"]:
+        check = rule["check_type"]
+        if check == "line":
+            for ln in cfg.lines:
+                if rule.get("parent"):
+                    if not (ln.parent and re.search(rule["parent"], ln.parent.text, re.I)):
+                        continue
+                elif ln.parent and not rule.get("any_depth"):
+                    continue
+                if re.search(rule["pattern"], ln.text, re.I) and applies(rule, cfg, ln.parent or ln):
+                    add(rule, ln)
+        elif check == "missing":
+            if applies(rule, cfg, None) and not any(re.search(rule["pattern"], ln.text, re.I) for ln in cfg.top):
+                add(rule, None)
+        elif check == "child_missing":
+            for ln in cfg.top:
+                if re.search(rule["parent"], ln.text, re.I) and applies(rule, cfg, ln) and not ln.has(rule["pattern"]):
+                    add(rule, ln)
+        elif check == "secret_type":
+            for s in found:
+                if s.kind in rule["secret_kinds"] and s.type in rule["secret_types"]:
+                    add(rule, s.line, "cleartext" if s.type == "0" else f"type {s.type}")
+        elif check == "secret_known":
+            for s in found:
+                plain = plaintext(s)
+                if plain is None:
+                    continue
+                how = "type 7 value decodes to" if s.type == "7" else "value is"
+                if plain.casefold() in known:
+                    add(rule, s.line, f"{how} a default or commonly guessed string")
+                elif plain.casefold() in {(s.user or "").casefold(), cfg.hostname.casefold()} - {""}:
+                    add(rule, s.line, f"{how} the username or hostname")
+    return out
+
+
+def make_finding(rule: dict[str, Any], device: str, file: str, ln: Optional[Line], detail: Optional[str],
+                 evidence: Optional[str] = None) -> Finding:
+    return Finding(rule["rule_id"], rule["title"], rule["kind"], rule["category"], rule["severity"], rule["mitre"],
+                   device, file, ln.num if ln else None,
+                   ln.parent.text if ln and ln.parent else None,
+                   evidence or (ln.text if ln else "(not present in config)"), detail, rule["remediation"])
+
+
+# --------------------------------------------------------------------------
+# Cross-device checks
+# --------------------------------------------------------------------------
+
+def secret_reuse(cfgs: list[Config], rule: dict[str, Any]) -> list[Finding]:
+    seen: dict[str, list[tuple[Config, Secret]]] = defaultdict(list)
+    for cfg in cfgs:
+        for s in secrets(cfg):
+            seen[plaintext(s) or f"{s.type}:{s.value}"].append((cfg, s))
+    out = []
+    for uses in seen.values():
+        devices = sorted({c.hostname for c, _ in uses})
+        if len(devices) > 1:
+            where = ", ".join(f"{c.hostname}:{s.line.num} ({s.kind})" for c, s in uses)
+            out.append(make_finding(rule, "(fleet)", "", None, where, f"shared by {len(devices)} devices"))
+    return out
+
+
+Net = ipaddress.IPv4Network
+
+
+@dataclass
+class Route:
+    net: Net
+    hop: Optional[ipaddress.IPv4Address]   # None = connected, Null0 or interface-only: the walk stops
+    distance: int
+    line: Line
+
+
+ROUTE = rx(r"^ip route (?:vrf (?P<vrf>\S+) )?(?P<net>[\d.]+) (?P<mask>[\d.]+) (?P<rest>.+)$")
+
+
+def routing_table(cfg: Config) -> dict[str, list[Route]]:
+    """Connected and static IPv4 routes per VRF. All a config can prove on its own."""
+    tables: dict[str, list[Route]] = defaultdict(list)
+    for ln in cfg.lines:
+        try:
+            m = ROUTE.match(ln.text)
+            if m and ln.parent is None:
+                words = m["rest"].split()
+                if "global" in words:
+                    continue
+                hop = next((w for w in words[:2] if re.fullmatch(r"\d+(\.\d+){3}", w)), None)
+                after = words[words.index(hop) + 1:] if hop else words[1:]
+                dist = int(after[0]) if after and after[0].isdigit() else 1
+                tables[m["vrf"] or ""].append(Route(Net(f"{m['net']}/{m['mask']}", strict=False),
+                                                    ipaddress.IPv4Address(hop) if hop else None, dist, ln))
+            m = re.match(r"ip address ([\d.]+) ([\d.]+)", ln.text)
+            if m and ln.parent and not ln.parent.has(r"^shutdown$"):
+                tables[vrf_of(ln.parent)].append(Route(Net(f"{m[1]}/{m[2]}", strict=False), None, 0, ln))
+        except ValueError:
+            cfg.warnings.append(f"line {ln.num}: unreadable address, ignored for loop analysis")
+    return tables
+
+
+def vrf_of(intf: Line) -> str:
+    return next((m[1] for c in intf.children if (m := re.match(r"(?:ip )?vrf forwarding (\S+)", c.text))), "")
+
+
+def probe_address(net: Net, others: set[Net]) -> Optional[ipaddress.IPv4Address]:
+    """An address inside net that no more-specific known prefix covers."""
+    inner = sorted(n for n in others if n != net and n.subnet_of(net))
+    edges = [int(net.broadcast_address), int(net.network_address)]
+    edges += [e for n in inner for e in (int(n.broadcast_address) + 1, int(n.network_address) - 1)]
+    for e in edges:
+        if int(net.network_address) <= e <= int(net.broadcast_address):
+            addr = ipaddress.IPv4Address(e)
+            if not any(addr in n for n in inner):
+                return addr
+    return None
+
+
+def static_route_loops(cfgs: list[Config], rule: dict[str, Any]) -> list[Finding]:
+    tables = {c: routing_table(c) for c in cfgs}
+    owner: dict[tuple[str, ipaddress.IPv4Address], set[Config]] = defaultdict(set)
+    nets: dict[str, set[Net]] = defaultdict(set)
+    for cfg, by_vrf in tables.items():
+        for vrf, routes in by_vrf.items():
+            nets[vrf] |= {r.net for r in routes}
+        for ln in cfg.lines:
+            m = re.match(r"ip address ([\d.]+) [\d.]+", ln.text)
+            if m and ln.parent and not ln.parent.has(r"^shutdown$"):
+                try:
+                    owner[vrf_of(ln.parent), ipaddress.IPv4Address(m[1])].add(cfg)
+                except ValueError:
+                    pass
+
+    def best(cfg: Config, vrf: str, dst: ipaddress.IPv4Address) -> list[Route]:
+        hits = [r for r in tables[cfg].get(vrf, []) if dst in r.net]
+        if not hits:
+            return []
+        rank = min((-r.net.prefixlen, r.distance) for r in hits)
+        return [r for r in hits if (-r.net.prefixlen, r.distance) == rank]
+
+    loops: dict[tuple[str, frozenset[str]], Finding] = {}
+
+    def walk(cfg: Config, vrf: str, dst: ipaddress.IPv4Address, trail: list[tuple[Config, Route]],
+             done: set[Config]) -> None:
+        for route in best(cfg, vrf, dst):
+            if route.hop is None:
+                continue
+            owners = owner.get((vrf, route.hop), set())
+            if len(owners) != 1:     # next hop unknown, or duplicated address: prove nothing
+                continue
+            nxt = next(iter(owners))
+            steps = trail + [(cfg, route)]
+            names = [c for c, _ in steps]
+            if nxt in names:
+                cycle = steps[names.index(nxt):]
+                key = (vrf, frozenset(f"{c.file}:{r.line.num}" for c, r in cycle))
+                if key not in loops:
+                    first = cycle[0]
+                    shown = " -> ".join([c.hostname for c, _ in cycle] + [nxt.hostname])
+                    why = "; ".join(f"{c.hostname}:{r.line.num} {r.line.text}" for c, r in cycle)
+                    loops[key] = make_finding(rule, first[0].hostname, first[0].file, first[1].line,
+                                              f"{shown} for e.g. {dst}" + (f" in vrf {vrf}" if vrf else "")
+                                              + f" [{why}]")
+            elif nxt not in done:
+                walk(nxt, vrf, dst, steps, done)
+        done.add(cfg)
+
+    for cfg, by_vrf in tables.items():
+        for vrf, routes in by_vrf.items():
+            for r in routes:
+                if r.hop is not None:
+                    dst = probe_address(r.net, nets[vrf])
+                    if dst is not None:
+                        walk(cfg, vrf, dst, [], set())
+    return list(loops.values())
+
+
+# --------------------------------------------------------------------------
+# Baseline drift
+# --------------------------------------------------------------------------
+
+def drift(old: Config, new: Config) -> list[dict[str, Any]]:
+    a, b = {ln.path(): ln for ln in old.lines}, {ln.path(): ln for ln in new.lines}
+    rows = [{"device": new.hostname, "change": sign, "line": ln.num,
+             "parent": ln.parent.text if ln.parent else None, "text": ln.text}
+            for sign, src, other in (("removed", a, b), ("added", b, a))
+            for path, ln in src.items() if path not in other]
+    # First match wins in an ACL, so the same entries in a new order is a real change.
+    for path, ln in b.items():
+        if re.match(r"ip(v6)? access-list ", ln.text) and path in a:
+            was, now = [c.text for c in a[path].children], [c.text for c in ln.children]
+            if was != now and sorted(was) == sorted(now):
+                rows.append({"device": new.hostname, "change": "reordered", "line": ln.num,
+                             "parent": None, "text": ln.text})
+    return sorted(rows, key=lambda r: r["line"])
+
+
+def find_baseline(cfg: Config, base: list[Config], single: bool) -> Optional[Config]:
+    match = [b for b in base if b.hostname == cfg.hostname]
+    return match[0] if match else base[0] if single and len(base) == 1 else None
+
+
+# --------------------------------------------------------------------------
+# Reports
+# --------------------------------------------------------------------------
+
+def render_text(rep: dict[str, Any]) -> str:
+    out = [f"vlan1 {VERSION}  rules: {rep['rules_file']} (ATT&CK v{rep['attack_version']})", ""]
+    for d in rep["devices"]:
+        out.append(f"{d['hostname']}  ({d['file']}, sha256 {d['sha256'][:12]})")
+        if d["last_change"]:
+            out.append(f"  last change: {d['last_change']}")
+        if d["nvram_saved"]:
+            out.append(f"  last saved:  {d['nvram_saved']}")
+        out += [f"  warning: {w}" for w in d["warnings"]]
+    for e in rep["errors"]:
+        out.append(f"NOT AUDITED  {e['file']}: {e['error']}")
+
+    for kind, heading in (("misconfig", "MISCONFIGURATIONS"),
+                          ("lead", "LEADS: legitimate on some networks, check against what you expect")):
+        items = [f for f in rep["findings"] if f["kind"] == kind]
+        out += ["", f"{heading} ({len(items)})"]
+        groups: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+        for f in items:
+            groups[f["device"], f["rule_id"]].append(f)
+        for (device, rid), fs in groups.items():
+            f0 = fs[0]
+            out += ["", f"[{f0['severity']}] {device}  {rid}  {f0['title']}" + (f"  x{len(fs)}" if len(fs) > 1 else "")]
+            for f in fs[:8]:
+                mark = "NEW " if f["new"] else ""
+                where = f"line {f['line']}: " if f["line"] else ""
+                ctx = f"{f['parent']} / " if f["parent"] else ""
+                out.append(f"    {mark}{where}{ctx}{f['evidence']}" + (f"  ({f['detail']})" if f["detail"] else ""))
+            if len(fs) > 8:
+                out.append(f"    ... {len(fs) - 8} more, see json or csv output")
+            out.append(f"    fix: {f0['remediation']}" if kind == "misconfig" else f"    check: {f0['remediation']}")
+            out.append(f"    att&ck: {', '.join(f0['mitre'])}" if f0["mitre"] else "    att&ck: none, resilience issue")
+
+    if rep["drift"] is not None:
+        out += ["", f"CHANGES SINCE BASELINE ({len(rep['drift'])})"]
+        sign = {"added": "+", "removed": "-", "reordered": "~"}
+        out += [f"  {sign[r['change']]} {r['device']}:{r['line']}  " + (f"{r['parent']} / " if r["parent"] else "")
+                + r["text"] + ("  (entries reordered)" if r["change"] == "reordered" else "") for r in rep["drift"]]
+    return "\n".join(out) + "\n"
+
+
+def render_csv(rep: dict[str, Any]) -> str:
+    def safe(v: Any) -> Any:   # config text is attacker-influenced; do not let Excel run it
+        v = ";".join(v) if isinstance(v, list) else v
+        return "'" + v if isinstance(v, str) and v[:1] in "=+-@" and v else v
+
+    buf = io.StringIO()
+    w = csv.DictWriter(buf, fieldnames=list(Finding.__dataclass_fields__), lineterminator="\n")
+    w.writeheader()
+    for f in rep["findings"]:
+        w.writerow({k: safe(v) for k, v in f.items()})
+    return buf.getvalue()
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+
+def collect(paths: list[Path], errors: list[dict[str, str]]) -> list[Config]:
+    files: list[Path] = []
+    for p in paths:
+        if p.is_dir():
+            hits = sorted(f for f in p.rglob("*") if f.is_file() and f.suffix.lower() in CONFIG_SUFFIXES)
+            if not hits:
+                errors.append({"file": str(p), "error": "no .cfg, .txt, .conf, .config or .log files in folder"})
+            files += hits
+        else:
+            files.append(p)
+    out = []
+    for f in dict.fromkeys(files):
+        try:
+            out.append(parse(str(f), f.read_bytes()))
+        except (InputError, OSError) as e:
+            errors.append({"file": str(f), "error": str(e)})
+    return out
+
+
+def build_report(cfgs: list[Config], doc: dict[str, Any], base: Optional[list[Config]] = None,
+                 errors: Optional[list[dict[str, str]]] = None, rules_file: str = "",
+                 show_secrets: bool = False) -> dict[str, Any]:
+    findings: list[Finding] = []
+    changes: Optional[list[dict[str, Any]]] = None if base is None else []
+
+    names = [c.hostname for c in cfgs]
+    for c in cfgs:
+        mine = evaluate(c, doc)
+        if base is not None:
+            old = find_baseline(c, base, len(cfgs) == 1)
+            if old is None:
+                c.warnings.append("no baseline for this hostname, drift not checked")
+            else:
+                if old.hostname != c.hostname:
+                    c.warnings.append(f"baseline hostname is {old.hostname}, compared anyway")
+                before = {(f.rule_id, f.parent, f.evidence) for f in evaluate(old, doc)}
+                for f in mine:
+                    f.new = (f.rule_id, f.parent, f.evidence) not in before
+                changes += drift(old, c)
+        findings += mine
+        if names.count(c.hostname) > 1:
+            c.warnings.append("hostname appears in more than one file; cross-device results may be wrong")
+
+    for rule in doc["rules"]:
+        if len(cfgs) > 1 and rule["check_type"] == "secret_reuse":
+            findings += secret_reuse(cfgs, rule)
+        elif len(cfgs) > 1 and rule["check_type"] == "static_route_loop":
+            findings += static_route_loops(cfgs, rule)
+
+    findings.sort(key=lambda f: (SEVERITIES.index(f.severity), f.device, f.rule_id, f.line or 0))
+    rows = [asdict(f) for f in findings]
+    if not show_secrets:
+        for r in rows:
+            r["evidence"] = redact(r["evidence"])
+            r["parent"] = redact(r["parent"]) if r["parent"] else None
+        for r in changes or []:
+            r["text"] = redact(r["text"])
+            r["parent"] = redact(r["parent"]) if r["parent"] else None
+    return {
+        "schema_version": 1, "tool": f"vlan1 {VERSION}", "rules_file": rules_file,
+        "attack_version": doc["attack_version"], "secrets_shown": show_secrets,
+        "devices": [{k: getattr(c, k) for k in ("hostname", "file", "sha256", "last_change", "nvram_saved", "warnings")}
+                    for c in cfgs],
+        "errors": errors or [], "findings": rows, "drift": changes,
+    }
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Audit Cisco IOS/IOS-XE running-configs offline.")
+    ap.add_argument("config", type=Path, nargs="+", help="config file(s) or folder(s)")
+    ap.add_argument("-r", "--rules", type=Path, default=Path(__file__).resolve().parent / "rules" / "ios_xe.json")
+    ap.add_argument("-b", "--baseline", type=Path, help="known-good config or folder, matched by hostname")
+    ap.add_argument("-f", "--format", choices=["text", "json", "csv"], default="text")
+    ap.add_argument("-o", "--output", type=Path, help="write here instead of stdout (created owner-only)")
+    ap.add_argument("--min-severity", type=str.upper, choices=SEVERITIES, default="LOW")
+    ap.add_argument("--fail-on", type=str.upper, choices=SEVERITIES, help="exit 1 if a misconfig is this bad or worse")
+    ap.add_argument("--show-secrets", action="store_true", help="do not mask passwords, keys and communities")
+    args = ap.parse_args(argv)
+
+    try:
+        doc = load_rules(args.rules)
+    except (OSError, ValueError, KeyError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    errors: list[dict[str, str]] = []
+    cfgs = collect(args.config, errors)
+    base = collect([args.baseline], errors) if args.baseline else None
+    rep = build_report(cfgs, doc, base, errors, args.rules.name, args.show_secrets)
+    cut = SEVERITIES.index(args.min_severity)
+    rep["findings"] = [f for f in rep["findings"] if SEVERITIES.index(f["severity"]) <= cut]
+
+    text = {"text": render_text, "csv": render_csv, "json": lambda r: json.dumps(r, indent=2) + "\n"}[args.format](rep)
+    if args.output:
+        fd = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.write(text)
+    else:
+        sys.stdout.write(text)
+    for e in errors:
+        print(f"not audited: {e['file']}: {e['error']}", file=sys.stderr)
+    if errors:
+        return 2
+    if args.fail_on and any(f["kind"] == "misconfig" and SEVERITIES.index(f["severity"]) <= SEVERITIES.index(args.fail_on)
+                            for f in rep["findings"]):
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

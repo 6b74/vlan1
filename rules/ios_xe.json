@@ -1,0 +1,660 @@
+{
+  "schema_version": 1,
+  "platform": "Cisco IOS / IOS-XE",
+  "attack_version": "20.1",
+  "known_values": ["cisco", "admin", "administrator", "password", "passw0rd", "password1", "p@ssw0rd", "cisco123", "cisco1234", "cisco12345", "admin123", "secret", "changeme", "default", "router", "switch", "letmein", "root", "toor", "test", "guest", "user", "1234", "12345", "123456", "12345678", "public", "private", "community", "snmp", "snmpd", "manager", "monitor", "read", "write", "readonly", "readwrite", "all", "secret123", "tacacs", "radius", "cisco!", "c1sco", "c1sc0", "class", "san-fran", "ilmi"],
+  "rules": [
+    {
+      "rule_id": "IOS-CRED-001",
+      "title": "Default or commonly guessed credential",
+      "kind": "misconfig",
+      "category": "credentials",
+      "severity": "CRITICAL",
+      "mitre": ["T1078.001", "T1110.001"],
+      "check_type": "secret_known",
+      "remediation": "Change it now and treat the device as exposed until its logs are reviewed. Hashed values (types 5, 8, 9) cannot be checked this way."
+    },
+    {
+      "rule_id": "IOS-CRED-002",
+      "title": "Login password stored in cleartext or type 7",
+      "kind": "misconfig",
+      "category": "credentials",
+      "severity": "HIGH",
+      "mitre": ["T1552", "T1602.002"],
+      "check_type": "secret_type",
+      "secret_kinds": ["login"],
+      "secret_types": ["0", "7"],
+      "remediation": "Use type 8: 'username <u> algorithm-type sha256 secret <p>' and 'enable algorithm-type sha256 secret <p>'. On lines, use AAA instead of a line password."
+    },
+    {
+      "rule_id": "IOS-CRED-003",
+      "title": "Login secret uses a weak hash (type 4 or 5)",
+      "kind": "misconfig",
+      "category": "credentials",
+      "severity": "MEDIUM",
+      "mitre": ["T1110.002"],
+      "check_type": "secret_type",
+      "secret_kinds": ["login"],
+      "secret_types": ["4", "5"],
+      "remediation": "Re-set the secret as type 8 (algorithm-type sha256)."
+    },
+    {
+      "rule_id": "IOS-CRED-004",
+      "title": "Shared key stored in cleartext or type 7",
+      "kind": "misconfig",
+      "category": "credentials",
+      "severity": "MEDIUM",
+      "mitre": ["T1552", "T1602.002"],
+      "check_type": "secret_type",
+      "secret_kinds": ["key"],
+      "secret_types": ["0", "7"],
+      "remediation": "These keys must be reversible, so use type 6: 'key config-key password-encrypt' plus 'password encryption aes'."
+    },
+    {
+      "rule_id": "IOS-CRED-005",
+      "title": "Same secret used on more than one device",
+      "kind": "misconfig",
+      "category": "credentials",
+      "severity": "MEDIUM",
+      "mitre": ["T1078.003"],
+      "check_type": "secret_reuse",
+      "remediation": "One recovered config opens every device listed. Use central AAA and unique local fallback accounts."
+    },
+    {
+      "rule_id": "IOS-CRED-006",
+      "title": "AAA not enabled",
+      "kind": "misconfig",
+      "category": "credentials",
+      "severity": "MEDIUM",
+      "mitre": ["T1078.003"],
+      "check_type": "missing",
+      "pattern": "^aaa new-model$",
+      "remediation": "Configure 'aaa new-model' with TACACS+ or RADIUS and local fallback."
+    },
+    {
+      "rule_id": "IOS-MGMT-001",
+      "title": "Cleartext HTTP management server enabled",
+      "kind": "misconfig",
+      "category": "management",
+      "severity": "HIGH",
+      "mitre": ["T1190", "T1040"],
+      "check_type": "line",
+      "pattern": "^ip http server$",
+      "remediation": "Configure 'no ip http server'. If the web UI is not needed also 'no ip http secure-server' (CVE-2023-20198 is reachable through either)."
+    },
+    {
+      "rule_id": "IOS-MGMT-002",
+      "title": "HTTPS management enabled with no access-class",
+      "kind": "misconfig",
+      "category": "management",
+      "severity": "MEDIUM",
+      "mitre": ["T1190"],
+      "check_type": "line",
+      "pattern": "^ip http secure-server$",
+      "unless": [
+        {
+          "global": ["^ip http access-class "]
+        }
+      ],
+      "remediation": "Disable with 'no ip http secure-server', or restrict it with 'ip http access-class'."
+    },
+    {
+      "rule_id": "IOS-MGMT-003",
+      "title": "Telnet permitted on VTY lines",
+      "kind": "misconfig",
+      "category": "management",
+      "severity": "HIGH",
+      "mitre": ["T1040"],
+      "check_type": "line",
+      "parent": "^line vty ",
+      "pattern": "^transport input .*\\b(telnet|all)\\b",
+      "remediation": "Configure 'transport input ssh'."
+    },
+    {
+      "rule_id": "IOS-MGMT-004",
+      "title": "VTY lines do not state a transport",
+      "kind": "lead",
+      "category": "management",
+      "severity": "MEDIUM",
+      "mitre": ["T1040"],
+      "check_type": "child_missing",
+      "parent": "^line vty ",
+      "pattern": "^transport input ",
+      "remediation": "The default differs by release and can include telnet. Set 'transport input ssh' explicitly."
+    },
+    {
+      "rule_id": "IOS-MGMT-005",
+      "title": "VTY lines have no inbound access-class",
+      "kind": "misconfig",
+      "category": "management",
+      "severity": "MEDIUM",
+      "mitre": ["T1078.003", "T1110"],
+      "check_type": "child_missing",
+      "parent": "^line vty ",
+      "pattern": "^(ipv6 )?access-class \\S+ in\\b",
+      "unless": [
+        {
+          "child": ["^transport input none$"]
+        }
+      ],
+      "remediation": "Apply 'access-class <acl> in' limiting sources to management networks."
+    },
+    {
+      "rule_id": "IOS-MGMT-006",
+      "title": "VTY lines need no login",
+      "kind": "misconfig",
+      "category": "management",
+      "severity": "CRITICAL",
+      "mitre": ["T1078"],
+      "check_type": "line",
+      "parent": "^line vty ",
+      "pattern": "^no login$",
+      "unless": [
+        {
+          "child": ["^transport input none$"]
+        }
+      ],
+      "remediation": "Remove 'no login' and require AAA or 'login local'."
+    },
+    {
+      "rule_id": "IOS-MGMT-007",
+      "title": "Line drops users straight into privilege 15",
+      "kind": "misconfig",
+      "category": "management",
+      "severity": "HIGH",
+      "mitre": ["T1078.003"],
+      "check_type": "line",
+      "parent": "^line ",
+      "pattern": "^privilege level 15$",
+      "remediation": "Remove 'privilege level 15' from the line and assign privilege per user."
+    },
+    {
+      "rule_id": "IOS-MGMT-008",
+      "title": "Line session never times out",
+      "kind": "misconfig",
+      "category": "management",
+      "severity": "MEDIUM",
+      "mitre": ["T1078"],
+      "check_type": "line",
+      "parent": "^line ",
+      "pattern": "^exec-timeout 0( 0)?$",
+      "remediation": "Set 'exec-timeout 10 0' or lower."
+    },
+    {
+      "rule_id": "IOS-MGMT-009",
+      "title": "SSH version 2 not enforced",
+      "kind": "lead",
+      "category": "management",
+      "severity": "LOW",
+      "mitre": ["T1040"],
+      "check_type": "missing",
+      "pattern": "^ip ssh version 2$",
+      "remediation": "Configure 'ip ssh version 2'. Recent IOS-XE releases only speak v2 and may omit the line."
+    },
+    {
+      "rule_id": "IOS-MGMT-010",
+      "title": "SNMP community with write access",
+      "kind": "misconfig",
+      "category": "management",
+      "severity": "HIGH",
+      "mitre": ["T1602.001", "T1602.002"],
+      "check_type": "line",
+      "pattern": "^snmp-server community \\S+ (.* )?RW\\b",
+      "remediation": "Remove it. A write community can copy off or replace the running-config. Use SNMPv3 authPriv."
+    },
+    {
+      "rule_id": "IOS-MGMT-011",
+      "title": "SNMP community with no access list",
+      "kind": "misconfig",
+      "category": "management",
+      "severity": "MEDIUM",
+      "mitre": ["T1602.001"],
+      "check_type": "line",
+      "pattern": "^snmp-server community \\S+( view \\S+)?( R[OW])?$",
+      "remediation": "Move to SNMPv3 authPriv. Until then bind the community to an ACL of your pollers."
+    },
+    {
+      "rule_id": "IOS-MGMT-012",
+      "title": "Smart Install not explicitly disabled",
+      "kind": "lead",
+      "category": "management",
+      "severity": "MEDIUM",
+      "mitre": ["T1190", "T1602.002"],
+      "check_type": "missing",
+      "pattern": "^no vstack$",
+      "when": {
+        "any": ["^switchport mode "]
+      },
+      "remediation": "On older Catalyst switches the client is on by default (CVE-2018-0171). Confirm with 'show vstack config', then 'no vstack'."
+    },
+    {
+      "rule_id": "IOS-MGMT-013",
+      "title": "Device serves files over TFTP",
+      "kind": "misconfig",
+      "category": "management",
+      "severity": "MEDIUM",
+      "mitre": ["T1602.002"],
+      "check_type": "line",
+      "pattern": "^tftp-server ",
+      "remediation": "Remove 'tftp-server' unless actively needed."
+    },
+    {
+      "rule_id": "IOS-MGMT-014",
+      "title": "Legacy service enabled",
+      "kind": "misconfig",
+      "category": "management",
+      "severity": "LOW",
+      "mitre": ["T1190"],
+      "check_type": "line",
+      "pattern": "^(service (tcp|udp)-small-servers|service finger|ip finger|service pad|ip identd|ip bootp server|service config)\\b",
+      "remediation": "Disable with the 'no' form of the command."
+    },
+    {
+      "rule_id": "IOS-L2-001",
+      "title": "Trunk still negotiates DTP",
+      "kind": "misconfig",
+      "category": "layer2",
+      "severity": "MEDIUM",
+      "mitre": ["T1599"],
+      "check_type": "child_missing",
+      "parent": "^interface (?!Vlan|Loopback|Tunnel|Null|BDI)\\S+",
+      "pattern": "^switchport nonegotiate$",
+      "when": {
+        "child": ["^switchport mode trunk$"]
+      },
+      "remediation": "Add 'switchport nonegotiate'."
+    },
+    {
+      "rule_id": "IOS-L2-002",
+      "title": "Trunk uses native VLAN 1",
+      "kind": "misconfig",
+      "category": "layer2",
+      "severity": "MEDIUM",
+      "mitre": ["T1599"],
+      "check_type": "child_missing",
+      "parent": "^interface (?!Vlan|Loopback|Tunnel|Null|BDI)\\S+",
+      "pattern": "^switchport trunk native vlan (?!1$)\\d+$",
+      "when": {
+        "child": ["^switchport mode trunk$"]
+      },
+      "unless": [
+        {
+          "global": ["^vlan dot1q tag native$"]
+        }
+      ],
+      "remediation": "Set 'switchport trunk native vlan <unused>' on both ends, or tag it with 'vlan dot1q tag native'."
+    },
+    {
+      "rule_id": "IOS-L2-003",
+      "title": "Port will form a trunk if asked",
+      "kind": "misconfig",
+      "category": "layer2",
+      "severity": "HIGH",
+      "mitre": ["T1599"],
+      "check_type": "line",
+      "parent": "^interface (?!Vlan|Loopback|Tunnel|Null|BDI)\\S+",
+      "pattern": "^switchport mode dynamic ",
+      "remediation": "Set 'switchport mode access' or 'switchport mode trunk', plus 'switchport nonegotiate'."
+    },
+    {
+      "rule_id": "IOS-L2-004",
+      "title": "Access port left in VLAN 1",
+      "kind": "misconfig",
+      "category": "layer2",
+      "severity": "LOW",
+      "mitre": [],
+      "check_type": "child_missing",
+      "parent": "^interface (?!Vlan|Loopback|Tunnel|Null|BDI|Port-channel)\\S+",
+      "pattern": "^switchport access vlan (?!1$)\\S+",
+      "when": {
+        "child": ["^switchport mode access$"]
+      },
+      "remediation": "Assign a real VLAN with 'switchport access vlan <id>'."
+    },
+    {
+      "rule_id": "IOS-L2-005",
+      "title": "DHCP snooping not enabled",
+      "kind": "misconfig",
+      "category": "layer2",
+      "severity": "MEDIUM",
+      "mitre": ["T1557.003"],
+      "check_type": "missing",
+      "pattern": "^ip dhcp snooping$",
+      "when": {
+        "any": ["^switchport mode access$"]
+      },
+      "remediation": "Configure 'ip dhcp snooping', 'ip dhcp snooping vlan <list>', and trust only uplinks."
+    },
+    {
+      "rule_id": "IOS-LOOP-001",
+      "title": "Spanning tree disabled for a VLAN",
+      "kind": "misconfig",
+      "category": "loops",
+      "severity": "HIGH",
+      "mitre": [],
+      "check_type": "line",
+      "pattern": "^no spanning-tree vlan ",
+      "remediation": "Remove with 'spanning-tree vlan <id>'. Nothing stops a bridging loop in these VLANs."
+    },
+    {
+      "rule_id": "IOS-LOOP-002",
+      "title": "BPDU filter disables spanning tree on a port",
+      "kind": "misconfig",
+      "category": "loops",
+      "severity": "HIGH",
+      "mitre": [],
+      "check_type": "line",
+      "parent": "^interface (?!Vlan|Loopback|Tunnel|Null|BDI)\\S+",
+      "pattern": "^spanning-tree bpdufilter enable$",
+      "remediation": "Remove 'spanning-tree bpdufilter enable' and use BPDU guard. BPDU guard on the same port cannot fire while the filter is on."
+    },
+    {
+      "rule_id": "IOS-LOOP-003",
+      "title": "Access port has no BPDU guard",
+      "kind": "misconfig",
+      "category": "loops",
+      "severity": "MEDIUM",
+      "mitre": ["T1557"],
+      "check_type": "child_missing",
+      "parent": "^interface (?!Vlan|Loopback|Tunnel|Null|BDI|Port-channel)\\S+",
+      "pattern": "^spanning-tree bpduguard enable$",
+      "when": {
+        "child": ["^switchport mode access$"]
+      },
+      "unless": [
+        {
+          "global": ["^spanning-tree portfast (edge )?bpduguard default$"],
+          "child": ["^spanning-tree portfast( edge)?$"]
+        },
+        {
+          "global": ["^spanning-tree portfast (edge )?bpduguard default$", "^spanning-tree portfast (edge )?default$"]
+        }
+      ],
+      "remediation": "Add 'spanning-tree bpduguard enable', or portfast plus the global bpduguard default."
+    },
+    {
+      "rule_id": "IOS-LOOP-004",
+      "title": "Portfast on a trunk",
+      "kind": "lead",
+      "category": "loops",
+      "severity": "MEDIUM",
+      "mitre": [],
+      "check_type": "line",
+      "parent": "^interface (?!Vlan|Loopback|Tunnel|Null|BDI)\\S+",
+      "pattern": "^spanning-tree portfast (edge )?trunk$",
+      "remediation": "Fine toward a server or hypervisor. Toward another switch it can loop, so remove it there."
+    },
+    {
+      "rule_id": "IOS-LOOP-005",
+      "title": "EtherChannel forced on without negotiation",
+      "kind": "misconfig",
+      "category": "loops",
+      "severity": "MEDIUM",
+      "mitre": [],
+      "check_type": "line",
+      "parent": "^interface (?!Vlan|Loopback|Tunnel|Null|BDI|Port-channel)\\S+",
+      "pattern": "^channel-group \\d+ mode on$",
+      "remediation": "Use LACP ('mode active'). With 'mode on' a bundle mismatch is not detected and can loop."
+    },
+    {
+      "rule_id": "IOS-LOOP-006",
+      "title": "Trunk has no loop guard or root guard",
+      "kind": "misconfig",
+      "category": "loops",
+      "severity": "LOW",
+      "mitre": [],
+      "check_type": "child_missing",
+      "parent": "^interface (?!Vlan|Loopback|Tunnel|Null|BDI)\\S+",
+      "pattern": "^spanning-tree guard (loop|root)$",
+      "when": {
+        "child": ["^switchport mode trunk$"]
+      },
+      "unless": [
+        {
+          "global": ["^spanning-tree loopguard default$"]
+        },
+        {
+          "child": ["^channel-group "]
+        }
+      ],
+      "remediation": "Configure 'spanning-tree loopguard default', or root guard on ports facing downstream switches."
+    },
+    {
+      "rule_id": "IOS-LOOP-007",
+      "title": "Access port has no storm control",
+      "kind": "misconfig",
+      "category": "loops",
+      "severity": "LOW",
+      "mitre": [],
+      "check_type": "child_missing",
+      "parent": "^interface (?!Vlan|Loopback|Tunnel|Null|BDI|Port-channel)\\S+",
+      "pattern": "^storm-control broadcast ",
+      "when": {
+        "child": ["^switchport mode access$"]
+      },
+      "remediation": "Add 'storm-control broadcast level <pct>' to cap the damage if a loop forms."
+    },
+    {
+      "rule_id": "IOS-LOOP-008",
+      "title": "Routes redistributed with no filter",
+      "kind": "lead",
+      "category": "loops",
+      "severity": "MEDIUM",
+      "mitre": [],
+      "check_type": "line",
+      "parent": "^(router |address-family )",
+      "pattern": "^redistribute (ospf|eigrp|bgp|rip|isis)\\b(?!.*route-map)",
+      "remediation": "If another router redistributes the other way, routes can feed back and loop. Filter or tag with a route-map."
+    },
+    {
+      "rule_id": "IOS-LOOP-009",
+      "title": "Split horizon disabled",
+      "kind": "lead",
+      "category": "loops",
+      "severity": "LOW",
+      "mitre": [],
+      "check_type": "line",
+      "parent": "^interface ",
+      "pattern": "^no ip split-horizon",
+      "remediation": "Expected on some hub-and-spoke tunnels. Elsewhere restore it with 'ip split-horizon'."
+    },
+    {
+      "rule_id": "IOS-LOOP-010",
+      "title": "Static routes form a forwarding loop",
+      "kind": "lead",
+      "category": "loops",
+      "severity": "HIGH",
+      "mitre": [],
+      "check_type": "static_route_loop",
+      "remediation": "Fix the static routes shown, or add a Null0 summary route at the aggregation point. Dynamic routes are not visible here, so confirm with 'show ip route'."
+    },
+    {
+      "rule_id": "IOS-LOG-001",
+      "title": "No remote syslog server",
+      "kind": "misconfig",
+      "category": "logging",
+      "severity": "MEDIUM",
+      "mitre": ["T1685"],
+      "check_type": "missing",
+      "pattern": "^logging (host |\\d+\\.\\d+\\.\\d+\\.\\d+)",
+      "remediation": "Configure 'logging host <ip>'."
+    },
+    {
+      "rule_id": "IOS-LOG-002",
+      "title": "Logging turned off",
+      "kind": "misconfig",
+      "category": "logging",
+      "severity": "HIGH",
+      "mitre": ["T1685"],
+      "check_type": "line",
+      "pattern": "^no logging (on|buffered|trap)$",
+      "remediation": "Restore with 'logging on'. If nobody owns this change, treat it as an incident."
+    },
+    {
+      "rule_id": "IOS-LOG-003",
+      "title": "Commands are not accounted",
+      "kind": "misconfig",
+      "category": "logging",
+      "severity": "MEDIUM",
+      "mitre": ["T1690"],
+      "check_type": "missing",
+      "pattern": "^aaa accounting commands 15 ",
+      "remediation": "Configure 'aaa accounting commands 15 default start-stop group tacacs+'."
+    },
+    {
+      "rule_id": "IOS-LOG-004",
+      "title": "No NTP source",
+      "kind": "misconfig",
+      "category": "logging",
+      "severity": "LOW",
+      "mitre": [],
+      "check_type": "missing",
+      "pattern": "^ntp (server|peer) ",
+      "remediation": "Configure 'ntp server <ip>'. Device logs cannot be lined up with Zeek or Arkime without it."
+    },
+    {
+      "rule_id": "IOS-LOG-005",
+      "title": "Log timestamps not set to date and time",
+      "kind": "misconfig",
+      "category": "logging",
+      "severity": "LOW",
+      "mitre": [],
+      "check_type": "missing",
+      "pattern": "^service timestamps log datetime",
+      "remediation": "Configure 'service timestamps log datetime msec localtime show-timezone'."
+    },
+    {
+      "rule_id": "IOS-HUNT-001",
+      "title": "Account name used in CVE-2023-20198 intrusions",
+      "kind": "lead",
+      "category": "hunt",
+      "severity": "CRITICAL",
+      "mitre": ["T1136.001"],
+      "check_type": "line",
+      "pattern": "^username (cisco_tac_admin|cisco_support|cisco_sys_manager)\\b",
+      "remediation": "Reported by Cisco and Talos as attacker-created. Preserve the config and logs before touching the device."
+    },
+    {
+      "rule_id": "IOS-HUNT-002",
+      "title": "Local account with privilege 15",
+      "kind": "lead",
+      "category": "hunt",
+      "severity": "MEDIUM",
+      "mitre": ["T1136.001", "T1078.003"],
+      "check_type": "line",
+      "pattern": "^username \\S+ (.* )?privilege 15\\b",
+      "remediation": "Match every one to a named owner."
+    },
+    {
+      "rule_id": "IOS-HUNT-003",
+      "title": "Traffic mirroring configured",
+      "kind": "lead",
+      "category": "hunt",
+      "severity": "MEDIUM",
+      "mitre": ["T1020.001", "T1040"],
+      "check_type": "line",
+      "pattern": "^(monitor session \\d+ (type|source|destination)|ip traffic-export )",
+      "remediation": "Confirm the destination is your own sensor. ERSPAN to an unknown IP is off-box collection."
+    },
+    {
+      "rule_id": "IOS-HUNT-004",
+      "title": "Tunnel interface",
+      "kind": "lead",
+      "category": "hunt",
+      "severity": "MEDIUM",
+      "mitre": ["T1572"],
+      "check_type": "line",
+      "pattern": "^interface Tunnel",
+      "remediation": "Confirm both endpoints are yours and the tunnel is on the diagram."
+    },
+    {
+      "rule_id": "IOS-HUNT-005",
+      "title": "Guest Shell or app hosting enabled",
+      "kind": "lead",
+      "category": "hunt",
+      "severity": "MEDIUM",
+      "mitre": ["T1059.004"],
+      "check_type": "line",
+      "pattern": "^(iox|app-hosting appid )",
+      "remediation": "A Linux container on the device, outside normal host monitoring. Check 'show app-hosting list' and disable if unused."
+    },
+    {
+      "rule_id": "IOS-HUNT-006",
+      "title": "SSH on a non-default port",
+      "kind": "lead",
+      "category": "hunt",
+      "severity": "HIGH",
+      "mitre": ["T1571"],
+      "check_type": "line",
+      "pattern": "^ip ssh port \\d+",
+      "remediation": "CISA reports Salt Typhoon opening SSH on 22x22 and xxx22 style ports. Confirm who configured this."
+    },
+    {
+      "rule_id": "IOS-HUNT-007",
+      "title": "Web UI on a non-default port",
+      "kind": "lead",
+      "category": "hunt",
+      "severity": "HIGH",
+      "mitre": ["T1571"],
+      "check_type": "line",
+      "pattern": "^ip http (port (?!80$)|secure-port (?!443$))\\d+",
+      "remediation": "Confirm who configured this. CISA reports HTTP moved to 18xxx ports."
+    },
+    {
+      "rule_id": "IOS-HUNT-008",
+      "title": "Embedded automation (EEM, kron, Tcl)",
+      "kind": "lead",
+      "category": "hunt",
+      "severity": "MEDIUM",
+      "mitre": ["T1053", "T1059.008"],
+      "check_type": "line",
+      "pattern": "^(event manager (applet|policy)|kron (occurrence|policy-list)|scripting tcl init) ",
+      "remediation": "Read what it runs. Attackers use these to persist and to hide commands."
+    },
+    {
+      "rule_id": "IOS-HUNT-009",
+      "title": "Device boots over the network",
+      "kind": "lead",
+      "category": "hunt",
+      "severity": "HIGH",
+      "mitre": ["T1542.005"],
+      "check_type": "line",
+      "pattern": "^boot (system|network|host) (tftp|ftp|rcp|http)",
+      "remediation": "Boot from local flash unless this is a documented design."
+    },
+    {
+      "rule_id": "IOS-HUNT-010",
+      "title": "Access list permits everything",
+      "kind": "lead",
+      "category": "hunt",
+      "severity": "LOW",
+      "mitre": ["T1686.002"],
+      "check_type": "line",
+      "any_depth": true,
+      "pattern": "^((access-list \\d+|\\d+) )?permit (ip )?any( any)?( log)?$",
+      "remediation": "Often the normal last line of a filter. Worth a look if it sits above a deny or is new since baseline."
+    },
+    {
+      "rule_id": "IOS-HUNT-011",
+      "title": "Access list 10, 20 or 50",
+      "kind": "lead",
+      "category": "hunt",
+      "severity": "LOW",
+      "mitre": ["T1686.002"],
+      "check_type": "line",
+      "pattern": "^(access-list|ip access-list standard) (10|20|50)\\b",
+      "remediation": "CISA reports Salt Typhoon adding its IPs to these numbers. Also very common in normal use, so check the addresses."
+    },
+    {
+      "rule_id": "IOS-HUNT-012",
+      "title": "Static NAT exposes an inside host",
+      "kind": "lead",
+      "category": "hunt",
+      "severity": "LOW",
+      "mitre": ["T1599.001"],
+      "check_type": "line",
+      "pattern": "^ip nat inside source static ",
+      "remediation": "Match each to an approved published service."
+    }
+  ]
+}
