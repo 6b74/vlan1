@@ -11,7 +11,7 @@ There are two ways in, with the same rules and the same answers:
 
 ## Terminal
 
-Drop, paste or `load` a config. Every command can be shortened the IOS way, `?` helps, Tab completes, and every blue item is clickable.
+Drop, paste or `load` a config. Click a finding and it opens beside the list with its fix and the config around it. Everything blue is clickable, and every click has a command. Commands can be shortened the IOS way, `?` helps, Tab completes, Esc closes a finding.
 
 | Command | Does |
 |---|---|
@@ -20,8 +20,10 @@ Drop, paste or `load` a config. Every command can be shortened the IOS way, `?` 
 | `no finding 3 approved by KT` | Mark reviewed, with a reason. Reopens itself if the evidence changes. |
 | `sh run` | The config with findings marked in place |
 | `sh drift` | What changed since the baseline |
+| `sh topo` | Links between the loaded devices, and where they disagree |
+| `sh rem`, `copy rem SW1 clipboard` | Fix commands for open findings |
 | `copy findings csv` or `json` | Export findings with review status |
-| `enable` / `disable` | Show or mask secrets |
+| `enable` / `disable` | Show secrets, with type 7 decoded, or mask them again |
 
 Output can be filtered with `| include`, `exclude`, `begin`, `section` and `count`. Nothing is saved, so export before closing the tab.
 
@@ -36,7 +38,7 @@ python3 audit.py samples/fleet --baseline samples/baseline  # demo of everything
 
 | Option | Does |
 |---|---|
-| `-f text\|json\|csv` | Report format. Default is text. |
+| `-f text\|json\|csv\|fixes` | Report format. Default is text. |
 | `-b, --baseline` | Known-good file or folder, matched by hostname. New findings are marked `NEW`. |
 | `--min-severity` | Hide anything lower. |
 | `--fail-on` | Exit 1 if a misconfiguration is this severe or worse. |
@@ -51,7 +53,19 @@ Capture with `terminal length 0`, then `show running-config`, through to the `en
 - **Misconfiguration**: wrong as written.
 - **Lead**: normal on some networks. Check it against what you expect. It is not a verdict.
 
+## Fix commands
+
+Fixes come in three groups, because a blind paste can lock you out of the device you are fixing:
+
+- **Tier 1, safe** (`fix_tier: "safe"`): live commands that cannot cut access or drop a port.
+- **Tier 2, check first** (`"verify"`): commented out, with a `CHECK:` command to run and the `RISK:` if you skip it.
+- **Investigate** (`"investigate"`): no command. Covers findings that need a decision, and hunt findings, where removing a rogue account or tunnel destroys evidence.
+
+Nothing in the output saves the config.
+
 ## Limits
+
+- Trunks are paired only when each end's description names the other's hostname, and only one port on each side does. Other trunks are not compared.
 
 - A config shows intent, not state. Loop findings are risks, not proof of a live loop. Confirm with `show spanning-tree` and `show ip route`.
 - The static route check sees IPv4 connected and static routes only, not OSPF, EIGRP or BGP, and it needs the config of every router in the loop.
@@ -71,7 +85,7 @@ Rules live in `rules/ios_xe.json`. Patterns are case-insensitive and match text 
 | `child_missing` | A block matching `parent` has no line matching `pattern`. Shut interfaces are skipped. |
 | `secret_type` | A secret of the listed kind is stored as one of the listed types. |
 
-`when` limits where a rule applies and `unless` suppresses it. Both take `global`, `child` and `any` pattern lists. Add a triggering config to `FIRES` in the tests; the suite fails if a rule has none.
+`fix` gives the commands, filled in from the finding with `{block}` (the parent line), `{0}` (the evidence) or `{1}` (a group in `match`). `fix_tier` is required on every rule. A `verify` fix also needs a `precheck` (a `show` command) and a `risk_note`, set on the rule or on one fix. `when` limits where a rule applies and `unless` suppresses it. Both take `global`, `child` and `any` pattern lists. Add a triggering config to `FIRES` in the tests; the suite fails if a rule has none.
 
 ```
 python3 tools/build-data.py               # after any change to rules/ or samples/

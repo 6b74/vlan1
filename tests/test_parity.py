@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import unittest
+from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -26,7 +27,8 @@ def python_report(files, base, show):
                 errors.append({"file": n, "error": str(e)})
         return out
     cfgs, b = load(files), None if base is None else load(base)
-    return json.loads(json.dumps(audit.build_report(cfgs, DOC, b, errors, "ios_xe.json", show)))
+    rep = json.loads(json.dumps(audit.build_report(cfgs, DOC, b, errors, "ios_xe.json", show)))
+    return {"rep": rep, "fixes": audit.render_fixes(rep, DOC)}
 
 
 def fuzz(seed):
@@ -43,7 +45,12 @@ def fuzz(seed):
             body.append(r.choice(blocks + secret).format(r.randint(0, 3)))
         for k in range(3):
             vrf = r.choice(["", "", " vrf forwarding RED\n"])
-            body.append(f"interface Vlan{k}\n{vrf} ip address 10.0.{k}.{n} 255.255.255.0\n")
+            body.append(f"interface Vlan{k}\n{vrf} ip address 10.0.{k}.{r.choice([n, n, n, 1])} 255.255.{r.choice(['255.0', '255.0', '255.128', '0.0'])}\n")
+        for peer in r.sample(range(1, 5), 2):
+            vlans = r.choice(["", " switchport trunk allowed vlan 10,20-30\n switchport trunk allowed vlan add 99\n",
+                              " switchport trunk allowed vlan except 5\n", " switchport trunk allowed vlan none\n", " switchport trunk allowed vlan 20\n"])
+            body.append(f"interface Te1/1/{peer}\n description to R{peer}.\n{vlans} switchport mode trunk\n"
+                        + r.choice(["", " switchport trunk native vlan 99\n"]))
         for _ in range(r.randint(1, 5)):
             net = r.choice(["0.0.0.0 0.0.0.0", "10.0.0.0 255.0.0.0", "10.0.1.128 255.255.255.128", "172.16.0.0 255.240.0.0",
                             "172.16.0.0 255.248.0.0", "10.9.9.9 255.0.255.0"])
@@ -77,13 +84,19 @@ class Parity(unittest.TestCase):
         payload = json.dumps([{"files": enc(f), "base": enc(b), "show": show} for f, b, show in cases])
         res = subprocess.run(["node", str(ROOT / "tests" / "parity.js")], input=payload, capture_output=True, text=True, encoding="utf-8")
         self.assertEqual(res.returncode, 0, res.stderr)
-        loops = 0
+        seen = Counter()
         for n, (case, js) in enumerate(zip(cases, json.loads(res.stdout))):
             with self.subTest(case=n):
                 py = python_report(*case)
-                loops += sum(f["rule_id"] == "IOS-LOOP-010" for f in py["findings"])
+                seen.update(f["rule_id"] for f in py["rep"]["findings"])
                 self.assertEqual(py, js)
-        self.assertGreater(loops, 50, "fuzzer stopped producing route loops, so it is not testing them")
+        for rid in ("IOS-LOOP-010", "IOS-CRED-005", "IOS-NET-001", "IOS-NET-002", "IOS-NET-003"):
+            self.assertGreater(seen[rid], 40, f"fuzzer stopped producing {rid}, so parity is not testing it")
+
+    def test_version_bumped_everywhere(self):
+        # The ?v= tags stop browsers pairing a cached script with a newer page.
+        self.assertEqual((ROOT / "index.html").read_text(encoding="utf-8").count(f"?v={audit.VERSION}\""), 4)
+        self.assertIn(f'VERSION = "{audit.VERSION}"', (ROOT / "engine.js").read_text(encoding="utf-8"))
 
     def test_data_js_is_current(self):
         ns = {"__name__": "build"}

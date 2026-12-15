@@ -65,7 +65,60 @@ window.VLAN1_DATA = {
      "T1110.001"
     ],
     "check_type": "secret_known",
-    "remediation": "Change it now and treat the device as exposed until its logs are reviewed. Hashed values (types 5, 8, 9) cannot be checked this way."
+    "remediation": "Change it now and treat the device as exposed until its logs are reviewed. Hashed values (types 5, 8, 9) cannot be checked this way.",
+    "fix_tier": "verify",
+    "fix": [
+     {
+      "match": "^username (\\S+) (?:.* )?privilege (\\d+)\\b",
+      "lines": [
+       "username {1} privilege {2} algorithm-type sha256 secret <NEW-SECRET>"
+      ],
+      "precheck": "show running-config | include ^username",
+      "risk_note": "IOS rejects the new secret while the user still has a 'password', so the user must be removed first. Keep a second session open."
+     },
+     {
+      "match": "^username (\\S+) ",
+      "lines": [
+       "username {1} algorithm-type sha256 secret <NEW-SECRET>"
+      ],
+      "precheck": "show running-config | include ^username",
+      "risk_note": "IOS rejects the new secret while the user still has a 'password', so the user must be removed first. Keep a second session open."
+     },
+     {
+      "match": "^enable ",
+      "lines": [
+       "enable algorithm-type sha256 secret <NEW-SECRET>",
+       "no enable password"
+      ],
+      "precheck": "show running-config | include ^enable",
+      "risk_note": "A mistyped secret locks you out of privileged mode. Test it in a second session before saving."
+     },
+     {
+      "match": "^snmp-server community (\\S+)",
+      "lines": [
+       "no snmp-server community {1}"
+      ],
+      "precheck": "show snmp",
+      "risk_note": "Monitoring that uses this community stops until SNMPv3 is in place. Run the check twice: rising counters mean it is in use."
+     },
+     {
+      "match": "^snmp-server host .+",
+      "lines": [
+       "no {0}"
+      ],
+      "precheck": "show snmp host",
+      "risk_note": "Traps to this host stop until it is re-added with SNMPv3."
+     },
+     {
+      "match": "^password ",
+      "lines": [
+       "{block}",
+       " no password"
+      ],
+      "precheck": "show running-config | section ^line",
+      "risk_note": "Locks the line unless AAA or 'login local' already works on it."
+     }
+    ]
    },
    {
     "rule_id": "IOS-CRED-002",
@@ -85,7 +138,60 @@ window.VLAN1_DATA = {
      "0",
      "7"
     ],
-    "remediation": "Use type 8: 'username <u> algorithm-type sha256 secret <p>' and 'enable algorithm-type sha256 secret <p>'. On lines, use AAA instead of a line password."
+    "remediation": "Use type 8: 'username <u> algorithm-type sha256 secret <p>' and 'enable algorithm-type sha256 secret <p>'. On lines, use AAA instead of a line password.",
+    "fix_tier": "verify",
+    "fix": [
+     {
+      "match": "^username (\\S+) (?:.* )?privilege (\\d+)\\b",
+      "lines": [
+       "username {1} privilege {2} algorithm-type sha256 secret <NEW-SECRET>"
+      ],
+      "precheck": "show running-config | include ^username",
+      "risk_note": "IOS rejects the new secret while the user still has a 'password', so the user must be removed first. Keep a second session open."
+     },
+     {
+      "match": "^username (\\S+) ",
+      "lines": [
+       "username {1} algorithm-type sha256 secret <NEW-SECRET>"
+      ],
+      "precheck": "show running-config | include ^username",
+      "risk_note": "IOS rejects the new secret while the user still has a 'password', so the user must be removed first. Keep a second session open."
+     },
+     {
+      "match": "^enable ",
+      "lines": [
+       "enable algorithm-type sha256 secret <NEW-SECRET>",
+       "no enable password"
+      ],
+      "precheck": "show running-config | include ^enable",
+      "risk_note": "A mistyped secret locks you out of privileged mode. Test it in a second session before saving."
+     },
+     {
+      "match": "^snmp-server community (\\S+)",
+      "lines": [
+       "no snmp-server community {1}"
+      ],
+      "precheck": "show snmp",
+      "risk_note": "Monitoring that uses this community stops until SNMPv3 is in place. Run the check twice: rising counters mean it is in use."
+     },
+     {
+      "match": "^snmp-server host .+",
+      "lines": [
+       "no {0}"
+      ],
+      "precheck": "show snmp host",
+      "risk_note": "Traps to this host stop until it is re-added with SNMPv3."
+     },
+     {
+      "match": "^password ",
+      "lines": [
+       "{block}",
+       " no password"
+      ],
+      "precheck": "show running-config | section ^line",
+      "risk_note": "Locks the line unless AAA or 'login local' already works on it."
+     }
+    ]
    },
    {
     "rule_id": "IOS-CRED-003",
@@ -104,7 +210,60 @@ window.VLAN1_DATA = {
      "4",
      "5"
     ],
-    "remediation": "Re-set the secret as type 8 (algorithm-type sha256)."
+    "remediation": "Re-set the secret as type 8 (algorithm-type sha256).",
+    "fix_tier": "verify",
+    "fix": [
+     {
+      "match": "^username (\\S+) (?:.* )?privilege (\\d+)\\b",
+      "lines": [
+       "username {1} privilege {2} algorithm-type sha256 secret <NEW-SECRET>"
+      ],
+      "precheck": "show running-config | include ^username",
+      "risk_note": "IOS rejects the new secret while the user still has a 'password', so the user must be removed first. Keep a second session open."
+     },
+     {
+      "match": "^username (\\S+) ",
+      "lines": [
+       "username {1} algorithm-type sha256 secret <NEW-SECRET>"
+      ],
+      "precheck": "show running-config | include ^username",
+      "risk_note": "IOS rejects the new secret while the user still has a 'password', so the user must be removed first. Keep a second session open."
+     },
+     {
+      "match": "^enable ",
+      "lines": [
+       "enable algorithm-type sha256 secret <NEW-SECRET>",
+       "no enable password"
+      ],
+      "precheck": "show running-config | include ^enable",
+      "risk_note": "A mistyped secret locks you out of privileged mode. Test it in a second session before saving."
+     },
+     {
+      "match": "^snmp-server community (\\S+)",
+      "lines": [
+       "no snmp-server community {1}"
+      ],
+      "precheck": "show snmp",
+      "risk_note": "Monitoring that uses this community stops until SNMPv3 is in place. Run the check twice: rising counters mean it is in use."
+     },
+     {
+      "match": "^snmp-server host .+",
+      "lines": [
+       "no {0}"
+      ],
+      "precheck": "show snmp host",
+      "risk_note": "Traps to this host stop until it is re-added with SNMPv3."
+     },
+     {
+      "match": "^password ",
+      "lines": [
+       "{block}",
+       " no password"
+      ],
+      "precheck": "show running-config | section ^line",
+      "risk_note": "Locks the line unless AAA or 'login local' already works on it."
+     }
+    ]
    },
    {
     "rule_id": "IOS-CRED-004",
@@ -124,7 +283,18 @@ window.VLAN1_DATA = {
      "0",
      "7"
     ],
-    "remediation": "These keys must be reversible, so use type 6: 'key config-key password-encrypt' plus 'password encryption aes'."
+    "remediation": "These keys must be reversible, so use type 6: 'key config-key password-encrypt' plus 'password encryption aes'.",
+    "fix_tier": "verify",
+    "precheck": "show running-config | include password encryption",
+    "risk_note": "Losing the master key means re-entering every shared key. Record it safely.",
+    "fix": [
+     {
+      "lines": [
+       "key config-key password-encrypt <MASTER-KEY>",
+       "password encryption aes"
+      ]
+     }
+    ]
    },
    {
     "rule_id": "IOS-CRED-005",
@@ -136,7 +306,8 @@ window.VLAN1_DATA = {
      "T1078.003"
     ],
     "check_type": "secret_reuse",
-    "remediation": "One recovered config opens every device listed. Use central AAA and unique local fallback accounts."
+    "remediation": "One recovered config opens every device listed. Use central AAA and unique local fallback accounts.",
+    "fix_tier": "investigate"
    },
    {
     "rule_id": "IOS-CRED-006",
@@ -149,7 +320,18 @@ window.VLAN1_DATA = {
     ],
     "check_type": "missing",
     "pattern": "^aaa new-model$",
-    "remediation": "Configure 'aaa new-model' with TACACS+ or RADIUS and local fallback."
+    "remediation": "Configure 'aaa new-model' with TACACS+ or RADIUS and local fallback.",
+    "fix_tier": "verify",
+    "precheck": "show running-config | include ^username",
+    "risk_note": "Changes login on every line at once. Without a tested local account and console access you can be locked out.",
+    "fix": [
+     {
+      "lines": [
+       "aaa new-model",
+       "aaa authentication login default group tacacs+ local"
+      ]
+     }
+    ]
    },
    {
     "rule_id": "IOS-MGMT-001",
@@ -163,7 +345,17 @@ window.VLAN1_DATA = {
     ],
     "check_type": "line",
     "pattern": "^ip http server$",
-    "remediation": "Configure 'no ip http server'. If the web UI is not needed also 'no ip http secure-server' (CVE-2023-20198 is reachable through either)."
+    "remediation": "Configure 'no ip http server'. If the web UI is not needed also 'no ip http secure-server' (CVE-2023-20198 is reachable through either).",
+    "fix_tier": "verify",
+    "precheck": "show ip http server connection",
+    "risk_note": "Stops the HTTP web UI, and web authentication portals that rely on it.",
+    "fix": [
+     {
+      "lines": [
+       "no ip http server"
+      ]
+     }
+    ]
    },
    {
     "rule_id": "IOS-MGMT-002",
@@ -183,7 +375,17 @@ window.VLAN1_DATA = {
       ]
      }
     ],
-    "remediation": "Disable with 'no ip http secure-server', or restrict it with 'ip http access-class'."
+    "remediation": "Disable with 'no ip http secure-server', or restrict it with 'ip http access-class'.",
+    "fix_tier": "verify",
+    "precheck": "show ip http server connection",
+    "risk_note": "Stops the web UI and RESTCONF for anyone using them.",
+    "fix": [
+     {
+      "lines": [
+       "no ip http secure-server"
+      ]
+     }
+    ]
    },
    {
     "rule_id": "IOS-MGMT-003",
@@ -197,7 +399,18 @@ window.VLAN1_DATA = {
     "check_type": "line",
     "parent": "^line vty ",
     "pattern": "^transport input .*\\b(telnet|all)\\b",
-    "remediation": "Configure 'transport input ssh'."
+    "remediation": "Configure 'transport input ssh'.",
+    "fix_tier": "verify",
+    "precheck": "show ip ssh",
+    "risk_note": "Locks you out if SSH login does not already work. Test it in a second session.",
+    "fix": [
+     {
+      "lines": [
+       "{block}",
+       " transport input ssh"
+      ]
+     }
+    ]
    },
    {
     "rule_id": "IOS-MGMT-004",
@@ -211,7 +424,18 @@ window.VLAN1_DATA = {
     "check_type": "child_missing",
     "parent": "^line vty ",
     "pattern": "^transport input ",
-    "remediation": "The default differs by release and can include telnet. Set 'transport input ssh' explicitly."
+    "remediation": "The default differs by release and can include telnet. Set 'transport input ssh' explicitly.",
+    "fix_tier": "verify",
+    "precheck": "show ip ssh",
+    "risk_note": "Locks you out if SSH login does not already work. Test it in a second session.",
+    "fix": [
+     {
+      "lines": [
+       "{block}",
+       " transport input ssh"
+      ]
+     }
+    ]
    },
    {
     "rule_id": "IOS-MGMT-005",
@@ -233,7 +457,18 @@ window.VLAN1_DATA = {
       ]
      }
     ],
-    "remediation": "Apply 'access-class <acl> in' limiting sources to management networks."
+    "remediation": "Apply 'access-class <acl> in' limiting sources to management networks.",
+    "fix_tier": "verify",
+    "precheck": "show users",
+    "risk_note": "Locks you out if the ACL is missing your own source address, which the check shows.",
+    "fix": [
+     {
+      "lines": [
+       "{block}",
+       " access-class <MGMT-ACL> in"
+      ]
+     }
+    ]
    },
    {
     "rule_id": "IOS-MGMT-006",
@@ -254,7 +489,18 @@ window.VLAN1_DATA = {
       ]
      }
     ],
-    "remediation": "Remove 'no login' and require AAA or 'login local'."
+    "remediation": "Remove 'no login' and require AAA or 'login local'.",
+    "fix_tier": "verify",
+    "precheck": "show running-config | include ^username|^aaa",
+    "risk_note": "Locks the line if there is no working local account. With AAA on, use a login authentication list instead.",
+    "fix": [
+     {
+      "lines": [
+       "{block}",
+       " login local"
+      ]
+     }
+    ]
    },
    {
     "rule_id": "IOS-MGMT-007",
@@ -268,7 +514,18 @@ window.VLAN1_DATA = {
     "check_type": "line",
     "parent": "^line ",
     "pattern": "^privilege level 15$",
-    "remediation": "Remove 'privilege level 15' from the line and assign privilege per user."
+    "remediation": "Remove 'privilege level 15' from the line and assign privilege per user.",
+    "fix_tier": "verify",
+    "precheck": "show running-config | include ^enable|^aaa authorization",
+    "risk_note": "Users land at a lower level, and cannot get back to 15 without an enable secret or AAA authorization.",
+    "fix": [
+     {
+      "lines": [
+       "{block}",
+       " no privilege level 15"
+      ]
+     }
+    ]
    },
    {
     "rule_id": "IOS-MGMT-008",
@@ -282,7 +539,16 @@ window.VLAN1_DATA = {
     "check_type": "line",
     "parent": "^line ",
     "pattern": "^exec-timeout 0( 0)?$",
-    "remediation": "Set 'exec-timeout 10 0' or lower."
+    "remediation": "Set 'exec-timeout 10 0' or lower.",
+    "fix_tier": "safe",
+    "fix": [
+     {
+      "lines": [
+       "{block}",
+       " exec-timeout 10 0"
+      ]
+     }
+    ]
    },
    {
     "rule_id": "IOS-MGMT-009",
@@ -295,7 +561,17 @@ window.VLAN1_DATA = {
     ],
     "check_type": "missing",
     "pattern": "^ip ssh version 2$",
-    "remediation": "Configure 'ip ssh version 2'. Recent IOS-XE releases only speak v2 and may omit the line."
+    "remediation": "Configure 'ip ssh version 2'. Recent IOS-XE releases only speak v2 and may omit the line.",
+    "fix_tier": "verify",
+    "precheck": "show ssh",
+    "risk_note": "Clients that only speak SSH version 1 stop connecting.",
+    "fix": [
+     {
+      "lines": [
+       "ip ssh version 2"
+      ]
+     }
+    ]
    },
    {
     "rule_id": "IOS-MGMT-010",
@@ -309,7 +585,18 @@ window.VLAN1_DATA = {
     ],
     "check_type": "line",
     "pattern": "^snmp-server community \\S+ (.* )?RW\\b",
-    "remediation": "Remove it. A write community can copy off or replace the running-config. Use SNMPv3 authPriv."
+    "remediation": "Remove it. A write community can copy off or replace the running-config. Use SNMPv3 authPriv.",
+    "fix_tier": "verify",
+    "precheck": "show snmp",
+    "risk_note": "Monitoring that uses this community stops until SNMPv3 is in place. Run the check twice: rising counters mean it is in use.",
+    "fix": [
+     {
+      "match": "^snmp-server community (\\S+)",
+      "lines": [
+       "no snmp-server community {1}"
+      ]
+     }
+    ]
    },
    {
     "rule_id": "IOS-MGMT-011",
@@ -322,7 +609,18 @@ window.VLAN1_DATA = {
     ],
     "check_type": "line",
     "pattern": "^snmp-server community \\S+( view \\S+)?( R[OW])?$",
-    "remediation": "Move to SNMPv3 authPriv. Until then bind the community to an ACL of your pollers."
+    "remediation": "Move to SNMPv3 authPriv. Until then bind the community to an ACL of your pollers.",
+    "fix_tier": "verify",
+    "precheck": "show snmp",
+    "risk_note": "Monitoring that uses this community stops until SNMPv3 is in place. Run the check twice: rising counters mean it is in use.",
+    "fix": [
+     {
+      "match": "^snmp-server community (\\S+)",
+      "lines": [
+       "no snmp-server community {1}"
+      ]
+     }
+    ]
    },
    {
     "rule_id": "IOS-MGMT-012",
@@ -341,7 +639,17 @@ window.VLAN1_DATA = {
       "^switchport mode "
      ]
     },
-    "remediation": "On older Catalyst switches the client is on by default (CVE-2018-0171). Confirm with 'show vstack config', then 'no vstack'."
+    "remediation": "On older Catalyst switches the client is on by default (CVE-2018-0171). Confirm with 'show vstack config', then 'no vstack'.",
+    "fix_tier": "verify",
+    "precheck": "show vstack config",
+    "risk_note": "Breaks Smart Install provisioning if it is in use. Platforms without the feature reject the command.",
+    "fix": [
+     {
+      "lines": [
+       "no vstack"
+      ]
+     }
+    ]
    },
    {
     "rule_id": "IOS-MGMT-013",
@@ -354,7 +662,17 @@ window.VLAN1_DATA = {
     ],
     "check_type": "line",
     "pattern": "^tftp-server ",
-    "remediation": "Remove 'tftp-server' unless actively needed."
+    "remediation": "Remove 'tftp-server' unless actively needed.",
+    "fix_tier": "verify",
+    "precheck": "show running-config | include ^tftp-server",
+    "risk_note": "Devices that boot or copy this file from here stop being able to.",
+    "fix": [
+     {
+      "lines": [
+       "no {0}"
+      ]
+     }
+    ]
    },
    {
     "rule_id": "IOS-MGMT-014",
@@ -367,7 +685,15 @@ window.VLAN1_DATA = {
     ],
     "check_type": "line",
     "pattern": "^(service (tcp|udp)-small-servers|service finger|ip finger|service pad|ip identd|ip bootp server|service config)\\b",
-    "remediation": "Disable with the 'no' form of the command."
+    "remediation": "Disable with the 'no' form of the command.",
+    "fix_tier": "safe",
+    "fix": [
+     {
+      "lines": [
+       "no {0}"
+      ]
+     }
+    ]
    },
    {
     "rule_id": "IOS-L2-001",
@@ -386,7 +712,18 @@ window.VLAN1_DATA = {
       "^switchport mode trunk$"
      ]
     },
-    "remediation": "Add 'switchport nonegotiate'."
+    "remediation": "Add 'switchport nonegotiate'.",
+    "fix_tier": "verify",
+    "precheck": "show interfaces switchport",
+    "risk_note": "Run the check on the other end. If it is not hard-set to trunk, the link drops out of trunking.",
+    "fix": [
+     {
+      "lines": [
+       "{block}",
+       " switchport nonegotiate"
+      ]
+     }
+    ]
    },
    {
     "rule_id": "IOS-L2-002",
@@ -412,7 +749,18 @@ window.VLAN1_DATA = {
       ]
      }
     ],
-    "remediation": "Set 'switchport trunk native vlan <unused>' on both ends, or tag it with 'vlan dot1q tag native'."
+    "remediation": "Set 'switchport trunk native vlan <unused>' on both ends, or tag it with 'vlan dot1q tag native'.",
+    "fix_tier": "verify",
+    "precheck": "show interfaces trunk",
+    "risk_note": "Change both ends together. A native VLAN mismatch blocks or leaks traffic between VLANs.",
+    "fix": [
+     {
+      "lines": [
+       "{block}",
+       " switchport trunk native vlan <UNUSED-VLAN>"
+      ]
+     }
+    ]
    },
    {
     "rule_id": "IOS-L2-003",
@@ -426,7 +774,19 @@ window.VLAN1_DATA = {
     "check_type": "line",
     "parent": "^interface (?!Vlan|Loopback|Tunnel|Null|BDI)\\S+",
     "pattern": "^switchport mode dynamic ",
-    "remediation": "Set 'switchport mode access' or 'switchport mode trunk', plus 'switchport nonegotiate'."
+    "remediation": "Set 'switchport mode access' or 'switchport mode trunk', plus 'switchport nonegotiate'.",
+    "fix_tier": "verify",
+    "precheck": "show interfaces trunk",
+    "risk_note": "If the port is trunking right now, every VLAN but one is cut off.",
+    "fix": [
+     {
+      "lines": [
+       "{block}",
+       " switchport mode access",
+       " switchport nonegotiate"
+      ]
+     }
+    ]
    },
    {
     "rule_id": "IOS-L2-004",
@@ -443,7 +803,18 @@ window.VLAN1_DATA = {
       "^switchport mode access$"
      ]
     },
-    "remediation": "Assign a real VLAN with 'switchport access vlan <id>'."
+    "remediation": "Assign a real VLAN with 'switchport access vlan <id>'.",
+    "fix_tier": "verify",
+    "precheck": "show mac address-table vlan 1",
+    "risk_note": "Moves whatever is plugged in to a new VLAN and likely a new address.",
+    "fix": [
+     {
+      "lines": [
+       "{block}",
+       " switchport access vlan <VLAN>"
+      ]
+     }
+    ]
    },
    {
     "rule_id": "IOS-L2-005",
@@ -461,7 +832,18 @@ window.VLAN1_DATA = {
       "^switchport mode access$"
      ]
     },
-    "remediation": "Configure 'ip dhcp snooping', 'ip dhcp snooping vlan <list>', and trust only uplinks."
+    "remediation": "Configure 'ip dhcp snooping', 'ip dhcp snooping vlan <list>', and trust only uplinks.",
+    "fix_tier": "verify",
+    "precheck": "show ip dhcp snooping",
+    "risk_note": "Clients stop getting addresses unless uplinks are trusted first with ip dhcp snooping trust.",
+    "fix": [
+     {
+      "lines": [
+       "ip dhcp snooping vlan <VLANS>",
+       "ip dhcp snooping"
+      ]
+     }
+    ]
    },
    {
     "rule_id": "IOS-LOOP-001",
@@ -472,7 +854,18 @@ window.VLAN1_DATA = {
     "mitre": [],
     "check_type": "line",
     "pattern": "^no spanning-tree vlan ",
-    "remediation": "Remove with 'spanning-tree vlan <id>'. Nothing stops a bridging loop in these VLANs."
+    "remediation": "Remove with 'spanning-tree vlan <id>'. Nothing stops a bridging loop in these VLANs.",
+    "fix_tier": "verify",
+    "precheck": "show spanning-tree summary",
+    "risk_note": "The VLAN re-converges and ports may block. Use a change window.",
+    "fix": [
+     {
+      "match": "^no (spanning-tree vlan .+)",
+      "lines": [
+       "{1}"
+      ]
+     }
+    ]
    },
    {
     "rule_id": "IOS-LOOP-002",
@@ -484,7 +877,18 @@ window.VLAN1_DATA = {
     "check_type": "line",
     "parent": "^interface (?!Vlan|Loopback|Tunnel|Null|BDI)\\S+",
     "pattern": "^spanning-tree bpdufilter enable$",
-    "remediation": "Remove 'spanning-tree bpdufilter enable' and use BPDU guard. BPDU guard on the same port cannot fire while the filter is on."
+    "remediation": "Remove 'spanning-tree bpdufilter enable' and use BPDU guard. BPDU guard on the same port cannot fire while the filter is on.",
+    "fix_tier": "verify",
+    "precheck": "show cdp neighbors",
+    "risk_note": "The port starts sending BPDUs. With BPDU guard on, it shuts if a switch is attached.",
+    "fix": [
+     {
+      "lines": [
+       "{block}",
+       " no spanning-tree bpdufilter enable"
+      ]
+     }
+    ]
    },
    {
     "rule_id": "IOS-LOOP-003",
@@ -519,7 +923,18 @@ window.VLAN1_DATA = {
       ]
      }
     ],
-    "remediation": "Add 'spanning-tree bpduguard enable', or portfast plus the global bpduguard default."
+    "remediation": "Add 'spanning-tree bpduguard enable', or portfast plus the global bpduguard default.",
+    "fix_tier": "verify",
+    "precheck": "show cdp neighbors",
+    "risk_note": "A port with a switch behind it shuts immediately (err-disabled).",
+    "fix": [
+     {
+      "lines": [
+       "{block}",
+       " spanning-tree bpduguard enable"
+      ]
+     }
+    ]
    },
    {
     "rule_id": "IOS-LOOP-004",
@@ -531,7 +946,18 @@ window.VLAN1_DATA = {
     "check_type": "line",
     "parent": "^interface (?!Vlan|Loopback|Tunnel|Null|BDI)\\S+",
     "pattern": "^spanning-tree portfast (edge )?trunk$",
-    "remediation": "Fine toward a server or hypervisor. Toward another switch it can loop, so remove it there."
+    "remediation": "Fine toward a server or hypervisor. Toward another switch it can loop, so remove it there.",
+    "fix_tier": "verify",
+    "precheck": "show cdp neighbors",
+    "risk_note": "Slows link-up on ports that face servers or hypervisors. Leave those alone.",
+    "fix": [
+     {
+      "lines": [
+       "{block}",
+       " no {0}"
+      ]
+     }
+    ]
    },
    {
     "rule_id": "IOS-LOOP-005",
@@ -543,7 +969,20 @@ window.VLAN1_DATA = {
     "check_type": "line",
     "parent": "^interface (?!Vlan|Loopback|Tunnel|Null|BDI|Port-channel)\\S+",
     "pattern": "^channel-group \\d+ mode on$",
-    "remediation": "Use LACP ('mode active'). With 'mode on' a bundle mismatch is not detected and can loop."
+    "remediation": "Use LACP ('mode active'). With 'mode on' a bundle mismatch is not detected and can loop.",
+    "fix_tier": "verify",
+    "precheck": "show etherchannel summary",
+    "risk_note": "The bundle drops until both ends match. Use a change window.",
+    "fix": [
+     {
+      "match": "^channel-group (\\d+) mode on",
+      "lines": [
+       "{block}",
+       " no {0}",
+       " channel-group {1} mode active"
+      ]
+     }
+    ]
    },
    {
     "rule_id": "IOS-LOOP-006",
@@ -572,7 +1011,15 @@ window.VLAN1_DATA = {
       ]
      }
     ],
-    "remediation": "Configure 'spanning-tree loopguard default', or root guard on ports facing downstream switches."
+    "remediation": "Configure 'spanning-tree loopguard default', or root guard on ports facing downstream switches.",
+    "fix_tier": "safe",
+    "fix": [
+     {
+      "lines": [
+       "spanning-tree loopguard default"
+      ]
+     }
+    ]
    },
    {
     "rule_id": "IOS-LOOP-007",
@@ -589,7 +1036,18 @@ window.VLAN1_DATA = {
       "^switchport mode access$"
      ]
     },
-    "remediation": "Add 'storm-control broadcast level <pct>' to cap the damage if a loop forms."
+    "remediation": "Add 'storm-control broadcast level <pct>' to cap the damage if a loop forms.",
+    "fix_tier": "verify",
+    "precheck": "show interfaces counters",
+    "risk_note": "Set too low, it drops legitimate broadcast such as ARP and DHCP.",
+    "fix": [
+     {
+      "lines": [
+       "{block}",
+       " storm-control broadcast level <PERCENT>"
+      ]
+     }
+    ]
    },
    {
     "rule_id": "IOS-LOOP-008",
@@ -601,7 +1059,8 @@ window.VLAN1_DATA = {
     "check_type": "line",
     "parent": "^(router |address-family )",
     "pattern": "^redistribute (ospf|eigrp|bgp|rip|isis)\\b(?!.*route-map)",
-    "remediation": "If another router redistributes the other way, routes can feed back and loop. Filter or tag with a route-map."
+    "remediation": "If another router redistributes the other way, routes can feed back and loop. Filter or tag with a route-map.",
+    "fix_tier": "investigate"
    },
    {
     "rule_id": "IOS-LOOP-009",
@@ -613,7 +1072,8 @@ window.VLAN1_DATA = {
     "check_type": "line",
     "parent": "^interface ",
     "pattern": "^no ip split-horizon",
-    "remediation": "Expected on some hub-and-spoke tunnels. Elsewhere restore it with 'ip split-horizon'."
+    "remediation": "Expected on some hub-and-spoke tunnels. Elsewhere restore it with 'ip split-horizon'.",
+    "fix_tier": "investigate"
    },
    {
     "rule_id": "IOS-LOOP-010",
@@ -623,7 +1083,8 @@ window.VLAN1_DATA = {
     "severity": "HIGH",
     "mitre": [],
     "check_type": "static_route_loop",
-    "remediation": "Fix the static routes shown, or add a Null0 summary route at the aggregation point. Dynamic routes are not visible here, so confirm with 'show ip route'."
+    "remediation": "Fix the static routes shown, or add a Null0 summary route at the aggregation point. Dynamic routes are not visible here, so confirm with 'show ip route'.",
+    "fix_tier": "investigate"
    },
    {
     "rule_id": "IOS-LOG-001",
@@ -636,7 +1097,17 @@ window.VLAN1_DATA = {
     ],
     "check_type": "missing",
     "pattern": "^logging (host |\\d+\\.\\d+\\.\\d+\\.\\d+)",
-    "remediation": "Configure 'logging host <ip>'."
+    "remediation": "Configure 'logging host <ip>'.",
+    "fix_tier": "verify",
+    "precheck": "show logging",
+    "risk_note": "Needs your collector address. Debug-level logging can load the device.",
+    "fix": [
+     {
+      "lines": [
+       "logging host <SYSLOG-IP>"
+      ]
+     }
+    ]
    },
    {
     "rule_id": "IOS-LOG-002",
@@ -649,7 +1120,16 @@ window.VLAN1_DATA = {
     ],
     "check_type": "line",
     "pattern": "^no logging (on|buffered|trap)$",
-    "remediation": "Restore with 'logging on'. If nobody owns this change, treat it as an incident."
+    "remediation": "Restore with 'logging on'. If nobody owns this change, treat it as an incident.",
+    "fix_tier": "safe",
+    "fix": [
+     {
+      "match": "^no (logging .+)",
+      "lines": [
+       "{1}"
+      ]
+     }
+    ]
    },
    {
     "rule_id": "IOS-LOG-003",
@@ -662,7 +1142,17 @@ window.VLAN1_DATA = {
     ],
     "check_type": "missing",
     "pattern": "^aaa accounting commands 15 ",
-    "remediation": "Configure 'aaa accounting commands 15 default start-stop group tacacs+'."
+    "remediation": "Configure 'aaa accounting commands 15 default start-stop group tacacs+'.",
+    "fix_tier": "verify",
+    "precheck": "show aaa servers",
+    "risk_note": "Needs AAA and a reachable TACACS+ server, or the records go nowhere.",
+    "fix": [
+     {
+      "lines": [
+       "aaa accounting commands 15 default start-stop group tacacs+"
+      ]
+     }
+    ]
    },
    {
     "rule_id": "IOS-LOG-004",
@@ -673,7 +1163,17 @@ window.VLAN1_DATA = {
     "mitre": [],
     "check_type": "missing",
     "pattern": "^ntp (server|peer) ",
-    "remediation": "Configure 'ntp server <ip>'. Device logs cannot be lined up with Zeek or Arkime without it."
+    "remediation": "Configure 'ntp server <ip>'. Device logs cannot be lined up with Zeek or Arkime without it.",
+    "fix_tier": "verify",
+    "precheck": "show ntp associations",
+    "risk_note": "Needs your time source. A large clock jump can upset certificates and log order.",
+    "fix": [
+     {
+      "lines": [
+       "ntp server <NTP-IP>"
+      ]
+     }
+    ]
    },
    {
     "rule_id": "IOS-LOG-005",
@@ -684,7 +1184,15 @@ window.VLAN1_DATA = {
     "mitre": [],
     "check_type": "missing",
     "pattern": "^service timestamps log datetime",
-    "remediation": "Configure 'service timestamps log datetime msec localtime show-timezone'."
+    "remediation": "Configure 'service timestamps log datetime msec localtime show-timezone'.",
+    "fix_tier": "safe",
+    "fix": [
+     {
+      "lines": [
+       "service timestamps log datetime msec localtime show-timezone"
+      ]
+     }
+    ]
    },
    {
     "rule_id": "IOS-HUNT-001",
@@ -697,7 +1205,8 @@ window.VLAN1_DATA = {
     ],
     "check_type": "line",
     "pattern": "^username (cisco_tac_admin|cisco_support|cisco_sys_manager)\\b",
-    "remediation": "Reported by Cisco and Talos as attacker-created. Preserve the config and logs before touching the device."
+    "remediation": "Reported by Cisco and Talos as attacker-created. Preserve the config and logs before touching the device.",
+    "fix_tier": "investigate"
    },
    {
     "rule_id": "IOS-HUNT-002",
@@ -711,7 +1220,8 @@ window.VLAN1_DATA = {
     ],
     "check_type": "line",
     "pattern": "^username \\S+ (.* )?privilege 15\\b",
-    "remediation": "Match every one to a named owner."
+    "remediation": "Match every one to a named owner.",
+    "fix_tier": "investigate"
    },
    {
     "rule_id": "IOS-HUNT-003",
@@ -725,7 +1235,8 @@ window.VLAN1_DATA = {
     ],
     "check_type": "line",
     "pattern": "^(monitor session \\d+ (type|source|destination)|ip traffic-export )",
-    "remediation": "Confirm the destination is your own sensor. ERSPAN to an unknown IP is off-box collection."
+    "remediation": "Confirm the destination is your own sensor. ERSPAN to an unknown IP is off-box collection.",
+    "fix_tier": "investigate"
    },
    {
     "rule_id": "IOS-HUNT-004",
@@ -738,7 +1249,8 @@ window.VLAN1_DATA = {
     ],
     "check_type": "line",
     "pattern": "^interface Tunnel",
-    "remediation": "Confirm both endpoints are yours and the tunnel is on the diagram."
+    "remediation": "Confirm both endpoints are yours and the tunnel is on the diagram.",
+    "fix_tier": "investigate"
    },
    {
     "rule_id": "IOS-HUNT-005",
@@ -751,7 +1263,8 @@ window.VLAN1_DATA = {
     ],
     "check_type": "line",
     "pattern": "^(iox|app-hosting appid )",
-    "remediation": "A Linux container on the device, outside normal host monitoring. Check 'show app-hosting list' and disable if unused."
+    "remediation": "A Linux container on the device, outside normal host monitoring. Check 'show app-hosting list' and disable if unused.",
+    "fix_tier": "investigate"
    },
    {
     "rule_id": "IOS-HUNT-006",
@@ -764,7 +1277,8 @@ window.VLAN1_DATA = {
     ],
     "check_type": "line",
     "pattern": "^ip ssh port \\d+",
-    "remediation": "CISA reports Salt Typhoon opening SSH on 22x22 and xxx22 style ports. Confirm who configured this."
+    "remediation": "CISA reports Salt Typhoon opening SSH on 22x22 and xxx22 style ports. Confirm who configured this.",
+    "fix_tier": "investigate"
    },
    {
     "rule_id": "IOS-HUNT-007",
@@ -777,7 +1291,8 @@ window.VLAN1_DATA = {
     ],
     "check_type": "line",
     "pattern": "^ip http (port (?!80$)|secure-port (?!443$))\\d+",
-    "remediation": "Confirm who configured this. CISA reports HTTP moved to 18xxx ports."
+    "remediation": "Confirm who configured this. CISA reports HTTP moved to 18xxx ports.",
+    "fix_tier": "investigate"
    },
    {
     "rule_id": "IOS-HUNT-008",
@@ -791,7 +1306,8 @@ window.VLAN1_DATA = {
     ],
     "check_type": "line",
     "pattern": "^(event manager (applet|policy)|kron (occurrence|policy-list)|scripting tcl init) ",
-    "remediation": "Read what it runs. Attackers use these to persist and to hide commands."
+    "remediation": "Read what it runs. Attackers use these to persist and to hide commands.",
+    "fix_tier": "investigate"
    },
    {
     "rule_id": "IOS-HUNT-009",
@@ -804,7 +1320,8 @@ window.VLAN1_DATA = {
     ],
     "check_type": "line",
     "pattern": "^boot (system|network|host) (tftp|ftp|rcp|http)",
-    "remediation": "Boot from local flash unless this is a documented design."
+    "remediation": "Boot from local flash unless this is a documented design.",
+    "fix_tier": "investigate"
    },
    {
     "rule_id": "IOS-HUNT-010",
@@ -818,7 +1335,8 @@ window.VLAN1_DATA = {
     "check_type": "line",
     "any_depth": true,
     "pattern": "^((access-list \\d+|\\d+) )?permit (ip )?any( any)?( log)?$",
-    "remediation": "Often the normal last line of a filter. Worth a look if it sits above a deny or is new since baseline."
+    "remediation": "Often the normal last line of a filter. Worth a look if it sits above a deny or is new since baseline.",
+    "fix_tier": "investigate"
    },
    {
     "rule_id": "IOS-HUNT-011",
@@ -831,7 +1349,8 @@ window.VLAN1_DATA = {
     ],
     "check_type": "line",
     "pattern": "^(access-list|ip access-list standard) (10|20|50)\\b",
-    "remediation": "CISA reports Salt Typhoon adding its IPs to these numbers. Also very common in normal use, so check the addresses."
+    "remediation": "CISA reports Salt Typhoon adding its IPs to these numbers. Also very common in normal use, so check the addresses.",
+    "fix_tier": "investigate"
    },
    {
     "rule_id": "IOS-HUNT-012",
@@ -844,7 +1363,41 @@ window.VLAN1_DATA = {
     ],
     "check_type": "line",
     "pattern": "^ip nat inside source static ",
-    "remediation": "Match each to an approved published service."
+    "remediation": "Match each to an approved published service.",
+    "fix_tier": "investigate"
+   },
+   {
+    "rule_id": "IOS-NET-001",
+    "title": "Same IP address on more than one device",
+    "kind": "lead",
+    "category": "topology",
+    "severity": "HIGH",
+    "mitre": [],
+    "check_type": "duplicate_ip",
+    "remediation": "Expected for anycast gateways and anycast RPs. Anywhere else one of them is wrong, or is impersonating the other. Compare with 'show ip arp'.",
+    "fix_tier": "investigate"
+   },
+   {
+    "rule_id": "IOS-NET-002",
+    "title": "Overlapping subnets across devices",
+    "kind": "lead",
+    "category": "topology",
+    "severity": "MEDIUM",
+    "mitre": [],
+    "check_type": "subnet_overlap",
+    "remediation": "Usually a wrong mask on one side. Hosts in the overlap become unreachable from part of the network.",
+    "fix_tier": "investigate"
+   },
+   {
+    "rule_id": "IOS-NET-003",
+    "title": "Trunk ends disagree on VLANs",
+    "kind": "lead",
+    "category": "topology",
+    "severity": "MEDIUM",
+    "mitre": [],
+    "check_type": "trunk_mismatch",
+    "remediation": "Make the allowed and native VLANs match on both ends. Ports are paired by description, so confirm with 'show cdp neighbors'.",
+    "fix_tier": "investigate"
    }
   ]
  },
@@ -854,8 +1407,12 @@ window.VLAN1_DATA = {
    "text": "hostname CORE-SW-01\n!\nenable password 7 0822455D0A16\nusername admin password 0 SuperSecret123\n!\nip http server\n!\ninterface GigabitEthernet1/0/1\n switchport mode access\n!\ninterface GigabitEthernet1/0/24\n switchport mode trunk\n!\nsnmp-server community public RO\n!\nline vty 0 4\n transport input telnet ssh\n!\nend"
   },
   {
+   "name": "ACC-SW-03.cfg",
+   "text": "hostname ACC-SW-03\n!\naaa new-model\naaa accounting commands 15 default start-stop group tacacs+\nservice timestamps log datetime msec localtime show-timezone\nspanning-tree mode rapid-pvst\nspanning-tree loopguard default\nip dhcp snooping vlan 20,30\nip dhcp snooping\nno vstack\n!\ninterface GigabitEthernet1/0/10\n switchport access vlan 30\n switchport mode access\n storm-control broadcast level 1.00\n!\ninterface TenGigabitEthernet1/1/1\n description uplink to CORE-SW-02\n switchport trunk native vlan 999\n switchport trunk allowed vlan 20,30,40\n switchport mode trunk\n switchport nonegotiate\n!\ninterface Vlan20\n ip address 10.20.0.1 255.255.255.128\n!\nno ip http server\nip ssh version 2\nlogging host 10.20.0.50\nntp server 10.20.0.51\n!\nline vty 0 4\n access-class 20 in\n exec-timeout 0 0\n transport input ssh\n!\nend\n"
+  },
+  {
    "name": "CORE-SW-02.cfg",
-   "text": "hostname CORE-SW-02\n!\naaa new-model\nspanning-tree mode rapid-pvst\nno spanning-tree vlan 30\n!\ninterface GigabitEthernet1/0/1\n no switchport\n ip address 10.0.0.2 255.255.255.252\n!\ninterface GigabitEthernet1/0/5\n switchport access vlan 30\n switchport mode access\n spanning-tree portfast\n spanning-tree bpdufilter enable\n!\ninterface Vlan20\n ip address 10.20.0.1 255.255.255.0\n!\nip route 0.0.0.0 0.0.0.0 10.0.0.1\n!\nno ip http server\nno vstack\nsnmp-server community Wint3r-Fake RO 20\nlogging host 10.20.0.50\n!\nline vty 0 4\n access-class 20 in\n transport input ssh\n!\nend\n"
+   "text": "hostname CORE-SW-02\n!\naaa new-model\nspanning-tree mode rapid-pvst\nno spanning-tree vlan 30\n!\ninterface GigabitEthernet1/0/1\n no switchport\n ip address 10.0.0.2 255.255.255.252\n!\ninterface GigabitEthernet1/0/5\n switchport access vlan 30\n switchport mode access\n spanning-tree portfast\n spanning-tree bpdufilter enable\n!\ninterface TenGigabitEthernet1/1/3\n description downlink to ACC-SW-03\n switchport trunk native vlan 999\n switchport trunk allowed vlan 20,30\n switchport mode trunk\n switchport nonegotiate\n!\ninterface Vlan20\n ip address 10.20.0.1 255.255.255.0\n!\nip route 0.0.0.0 0.0.0.0 10.0.0.1\n!\nno ip http server\nno vstack\nsnmp-server community Wint3r-Fake RO 20\nlogging host 10.20.0.50\n!\nline vty 0 4\n access-class 20 in\n transport input ssh\n!\nend\n"
   },
   {
    "name": "EDGE-RTR-01.cfg",

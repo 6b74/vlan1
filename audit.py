@@ -6,6 +6,7 @@ Standard library only, Python 3.9+. Reads files, never touches a device.
   audit.py sw1.cfg                          one device, text report
   audit.py configs/ -f json -o out.json     whole folder, plus cross-device checks
   audit.py configs/ --baseline known_good/  what changed since the last good copy
+  audit.py sw1.cfg -f fixes                 remediation commands, risky ones commented out
 
 Exit codes: 0 finished, 1 finding at or above --fail-on, 2 an input could not be audited.
 """
@@ -25,7 +26,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 SEVERITIES = ["CRITICAL", "HIGH", "MEDIUM", "LOW"]
 CONFIG_SUFFIXES = {".cfg", ".txt", ".conf", ".config", ".log"}
 
@@ -248,6 +249,15 @@ def redact(text: str) -> str:
     return URL_CREDS.sub(r"\1<redacted>@", FALLBACK.sub(r"\g<pre><redacted>", text))
 
 
+def decoded(text: str) -> Optional[str]:
+    """What a type 7 value on this line says, if it says anything printable."""
+    hit = match_secret(text)
+    if not hit or hit[1].groupdict().get("t") != "7":
+        return None
+    plain = decode_type7(hit[1]["v"])
+    return plain if plain and re.fullmatch(r"[ -~]+", plain) else None
+
+
 # --------------------------------------------------------------------------
 # Rules
 # --------------------------------------------------------------------------
@@ -267,10 +277,13 @@ class Finding:
     evidence: str
     detail: Optional[str]
     remediation: str
+    decoded: Optional[str] = None   # type 7 plaintext, only when secrets are shown
     new: Optional[bool] = None   # set only when a baseline was supplied
 
 
-COMMON = {"rule_id", "title", "kind", "category", "severity", "mitre", "check_type", "remediation", "when", "unless"}
+COMMON = {"rule_id", "title", "kind", "category", "severity", "mitre", "check_type", "remediation", "when", "unless",
+          "fix", "fix_tier", "precheck", "risk_note"}
+OPTIONAL = {"when", "unless", "fix", "precheck", "risk_note"}
 CHECKS = {   # check_type: (required keys, optional keys)
     "line": ({"pattern"}, {"parent", "any_depth"}),
     "missing": ({"pattern"}, set()),
@@ -279,6 +292,9 @@ CHECKS = {   # check_type: (required keys, optional keys)
     "secret_known": (set(), set()),
     "secret_reuse": (set(), set()),
     "static_route_loop": (set(), set()),
+    "duplicate_ip": (set(), set()),
+    "subnet_overlap": (set(), set()),
+    "trunk_mismatch": (set(), set()),
 }
 
 
@@ -296,7 +312,7 @@ def load_rules(path: Path) -> dict[str, Any]:
             errors.append(f"{rid}: unknown check_type {r.get('check_type')!r}")
             continue
         need, optional = CHECKS[r["check_type"]]
-        missing = (COMMON - {"when", "unless"} | need) - r.keys()
+        missing = (COMMON - OPTIONAL | need) - r.keys()
         extra = r.keys() - COMMON - need - optional
         if missing:
             errors.append(f"{rid}: missing {sorted(missing)}")
@@ -312,6 +328,20 @@ def load_rules(path: Path) -> dict[str, Any]:
             if clause.keys() - {"global", "child", "any"}:
                 errors.append(f"{rid}: unknown clause keys {sorted(clause)}")
             pats += [p for group in clause.values() for p in group]
+        tier, fixes = r.get("fix_tier"), r.get("fix", [])
+        if tier not in ("safe", "verify", "investigate") or bool(fixes) == (tier == "investigate"):
+            errors.append(f"{rid}: fix_tier must be safe or verify with a fix, or investigate without one")
+        if tier == "safe" and r.get("kind") == "lead":
+            errors.append(f"{rid}: a lead needs an analyst first, so its fix cannot be safe")
+        for fix in fixes:
+            if fix.keys() - {"match", "lines", "precheck", "risk_note"} or not fix.get("lines"):
+                errors.append(f"{rid}: fix needs lines, and only takes match, precheck and risk_note besides")
+            check, risk = (fix.get(k) or r.get(k) for k in ("precheck", "risk_note"))
+            if tier == "verify" and not (risk and (check or "").startswith("show ")):
+                errors.append(f"{rid}: a verify fix needs a precheck show command and a risk_note")
+            if tier == "safe" and (check or risk or any("<" in ln for ln in fix.get("lines", []))):
+                errors.append(f"{rid}: a safe fix cannot carry a precheck, a risk_note or a <PLACEHOLDER>")
+            pats += [fix["match"]] if "match" in fix else []
         for p in pats:
             if p.startswith(r"^\s"):
                 errors.append(f"{rid}: {p!r} expects leading whitespace, but text is matched already stripped")
@@ -520,6 +550,132 @@ def static_route_loops(cfgs: list[Config], rule: dict[str, Any]) -> list[Finding
     return list(loops.values())
 
 
+@dataclass
+class Addr:
+    cfg: Config
+    vrf: str
+    ip: ipaddress.IPv4Address
+    net: Net
+    line: Line
+
+    def where(self) -> str:
+        return f"{self.cfg.hostname}:{self.line.num} {self.line.parent.text.split(' ', 1)[-1]}"
+
+
+def addresses(cfgs: list[Config]) -> list[Addr]:
+    out = []
+    for cfg in cfgs:
+        for ln in cfg.lines:
+            m = re.match(r"ip address ([\d.]+) ([\d.]+)", ln.text)
+            if m and ln.parent and not ln.parent.has(r"^shutdown$"):
+                try:
+                    out.append(Addr(cfg, vrf_of(ln.parent), ipaddress.IPv4Address(m[1]), Net(f"{m[1]}/{m[2]}", strict=False), ln))
+                except ValueError:
+                    pass
+    return out
+
+
+def in_vrf(vrf: str) -> str:
+    return f" in vrf {vrf}" if vrf else ""
+
+
+def duplicate_ips(cfgs: list[Config], rule: dict[str, Any]) -> list[Finding]:
+    seen: dict[tuple[str, int], list[Addr]] = defaultdict(list)
+    for a in addresses(cfgs):
+        seen[a.vrf, int(a.ip)].append(a)
+    return [make_finding(rule, "(fleet)", "", None, ", ".join(a.where() for a in uses), f"{uses[0].ip}{in_vrf(vrf)}")
+            for (vrf, _), uses in sorted(seen.items()) if len({a.cfg.hostname for a in uses}) > 1]
+
+
+def subnet_overlaps(cfgs: list[Config], rule: dict[str, Any]) -> list[Finding]:
+    groups: dict[tuple[str, int, int], list[Addr]] = defaultdict(list)
+    for a in addresses(cfgs):
+        if a.net.prefixlen < 32:   # a loopback inside a larger range is normal
+            groups[a.vrf, int(a.net.network_address), a.net.prefixlen].append(a)
+    out, outer = [], []
+    for key in sorted(groups):
+        uses = groups[key]
+        net = uses[0].net
+        outer = [o for o in outer if o[0] == key[0] and net.subnet_of(o[1])]
+        for _, big, theirs in outer:
+            if len({a.cfg.hostname for a in theirs + uses}) > 1:
+                out.append(make_finding(rule, "(fleet)", "", None, ", ".join(a.where() for a in theirs + uses),
+                                        f"{net} sits inside {big}{in_vrf(key[0])}"))
+        outer.append((key[0], net, uses))
+    return out
+
+
+def vlan_set(intf: Line) -> set[int]:
+    """VLANs a trunk carries. No statement means all of them."""
+    every = set(range(1, 4095))
+    stated, out = False, set()
+    for c in intf.children:
+        m = re.match(r"switchport trunk allowed vlan (?:(add|except) )?(\S+)$", c.text)
+        if not m:
+            continue
+        stated = True
+        if m[2] in ("all", "none"):
+            out = set(every) if m[2] == "all" else set()
+            continue
+        ids: set[int] = set()
+        for part in m[2].split(","):
+            r = re.fullmatch(r"(\d{1,4})(?:-(\d{1,4}))?", part)
+            if r:
+                ids |= set(range(int(r[1]), int(r[2] or r[1]) + 1))
+        out = out | ids if m[1] == "add" else every - ids if m[1] == "except" else ids
+    return out & every if stated else every
+
+
+def vlan_text(ids: set[int]) -> str:
+    runs: list[list[int]] = []
+    for v in sorted(ids):
+        if runs and v == runs[-1][1] + 1:
+            runs[-1][1] = v
+        else:
+            runs.append([v, v])
+    return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in runs)
+
+
+def trunk_pairs(cfgs: list[Config]) -> list[tuple[Config, Line, Config, Line]]:
+    """Trunks whose descriptions name each other's hostname, when exactly one port on each side does."""
+    names: dict[tuple[str, str], list[tuple[Config, Line]]] = defaultdict(list)
+    hosts = {c.hostname.lower(): c for c in cfgs}
+    if len(hosts) != len(cfgs):
+        return []
+    for cfg in cfgs:
+        for ln in cfg.top:
+            if not ln.text.startswith("interface ") or ln.has(r"^shutdown$") or ln.has(r"^channel-group ") \
+                    or not ln.has(r"^switchport mode trunk$"):
+                continue
+            words: set[str] = set()
+            for c in ln.children:
+                if c.text.startswith("description "):
+                    words |= {w.strip(".-_") for w in re.findall(r"[a-z0-9_.-]+", c.text[12:].lower())}
+            for peer in sorted(words & hosts.keys() - {cfg.hostname.lower()}):
+                names[cfg.hostname.lower(), peer].append((cfg, ln))
+    return [(*ends[0], *names[b, a][0]) for (a, b), ends in sorted(names.items())
+            if a < b and len(ends) == 1 and len(names.get((b, a), [])) == 1]
+
+
+def trunk_mismatches(cfgs: list[Config], rule: dict[str, Any]) -> list[Finding]:
+    out = []
+    for ca, la, cb, lb in trunk_pairs(cfgs):
+        a, b = vlan_set(la), vlan_set(lb)
+        na, nb = (next((m[1] for c in ln.children if (m := re.match(r"switchport trunk native vlan (\d+)$", c.text))), "1")
+                  for ln in (la, lb))
+        diff = [f"only {c.hostname} allows {vlan_text(x)}" for c, x in ((ca, a - b), (cb, b - a)) if x]
+        if na != nb:
+            diff.append(f"native VLAN {na} on {ca.hostname}, {nb} on {cb.hostname}")
+        if diff:
+            ends = " to ".join(f"{c.hostname}:{ln.num} {ln.text.split(' ', 1)[-1]}" for c, ln in ((ca, la), (cb, lb)))
+            out.append(make_finding(rule, "(fleet)", "", None, "; ".join(diff), ends))
+    return out
+
+
+FLEET_CHECKS = {"secret_reuse": secret_reuse, "static_route_loop": static_route_loops, "duplicate_ip": duplicate_ips,
+                "subnet_overlap": subnet_overlaps, "trunk_mismatch": trunk_mismatches}
+
+
 # --------------------------------------------------------------------------
 # Baseline drift
 # --------------------------------------------------------------------------
@@ -575,7 +731,8 @@ def render_text(rep: dict[str, Any]) -> str:
                 mark = "NEW " if f["new"] else ""
                 where = f"line {f['line']}: " if f["line"] else ""
                 ctx = f"{f['parent']} / " if f["parent"] else ""
-                out.append(f"    {mark}{where}{ctx}{f['evidence']}" + (f"  ({f['detail']})" if f["detail"] else ""))
+                out.append(f"    {mark}{where}{ctx}{f['evidence']}" + (f'  (decoded: "{f["decoded"]}")' if f["decoded"] else "")
+                           + (f"  ({f['detail']})" if f["detail"] else ""))
             if len(fs) > 8:
                 out.append(f"    ... {len(fs) - 8} more, see json or csv output")
             out.append(f"    fix: {f0['remediation']}" if kind == "misconfig" else f"    check: {f0['remediation']}")
@@ -587,6 +744,54 @@ def render_text(rep: dict[str, Any]) -> str:
         out += [f"  {sign[r['change']]} {r['device']}:{r['line']}  " + (f"{r['parent']} / " if r["parent"] else "")
                 + r["text"] + ("  (entries reordered)" if r["change"] == "reordered" else "") for r in rep["drift"]]
     return "\n".join(out) + "\n"
+
+
+def fix_lines(f: dict[str, Any], rule: dict[str, Any]) -> Optional[dict[str, str]]:
+    """The commands for one finding with their tier, or None when the answer is to investigate."""
+    for fix in rule.get("fix", []):
+        m = re.search(fix.get("match", "^.*"), f["evidence"], re.I)
+        if m:
+            vals = {"block": f["parent"] or f["evidence"], **{str(n): m[n] or "" for n in range(m.re.groups + 1)}}
+            text = "\n".join(re.sub(r"\{(\w+)\}", lambda k: vals[k[1]], ln) for ln in fix["lines"])
+            check, risk = (fix.get(k) or rule.get(k) or "" for k in ("precheck", "risk_note"))
+            if "<redacted>" in text:
+                risk = "Secrets are masked, so unmask them to fill this in. " + risk
+            return {"text": text, "tier": rule["fix_tier"], "check": check, "risk": risk}
+    return None
+
+
+def render_fixes(rep: dict[str, Any], doc: dict[str, Any]) -> str:
+    """Per-device paste block. Only tier 1 is live. Tier 2 stays commented out next to its check and risk."""
+    rules = {r["rule_id"]: r for r in doc["rules"]}
+    out: list[str] = []
+    for device in dict.fromkeys(d["hostname"] for d in rep["devices"]):
+        safe: dict[str, None] = {}
+        verify: dict[tuple[str, str, str], dict[str, Any]] = {}
+        look: list[str] = []
+        done: set[str] = set()
+        for f in (f for f in rep["findings"] if f["device"] == device):
+            fix = fix_lines(f, rules[f["rule_id"]])
+            if fix is None:
+                where = f"line {f['line']}, " if f["line"] else ""
+                look.append(f"! [{f['severity']}] {f['title']} ({where}{f['rule_id']})")
+            elif fix["tier"] == "safe" and "<redacted>" not in fix["text"]:
+                safe[fix["text"]] = None
+            elif fix["text"] not in done:
+                done.add(fix["text"])
+                g = verify.setdefault((f["rule_id"], fix["check"], fix["risk"]), {"title": f"[{f['severity']}] {f['title']}", "blocks": []})
+                g["blocks"].append(fix["text"])
+        out += [f"! vlan1 fixes for {device}", "! Review every line. Nothing here saves the config.", "!",
+                "! TIER 1: SAFE / NON-DISRUPTIVE"]
+        out += ["configure terminal", *"\n".join(safe).split("\n"), "end"] if safe else ["! None for this device."]
+        if verify:
+            out += ["!", "! TIER 2: CHECK FIRST (commented out: can cut access, drop traffic or needs a value from you)"]
+            for (_, check, risk), g in verify.items():
+                out += ["!", f"! {g['title']}", f"! CHECK: {check}", f"! RISK: {risk}"]
+                out += ["! " + ln for b in g["blocks"] for ln in b.split("\n")]
+        if look:
+            out += ["!", "! INVESTIGATE: no command offered, because it needs a decision or removing it can destroy evidence", *look]
+        out.append("")
+    return "\n".join(out)
 
 
 def render_csv(rep: dict[str, Any]) -> str:
@@ -650,14 +855,15 @@ def build_report(cfgs: list[Config], doc: dict[str, Any], base: Optional[list[Co
             c.warnings.append("hostname appears in more than one file; cross-device results may be wrong")
 
     for rule in doc["rules"]:
-        if len(cfgs) > 1 and rule["check_type"] == "secret_reuse":
-            findings += secret_reuse(cfgs, rule)
-        elif len(cfgs) > 1 and rule["check_type"] == "static_route_loop":
-            findings += static_route_loops(cfgs, rule)
+        if len(cfgs) > 1 and rule["check_type"] in FLEET_CHECKS:
+            findings += FLEET_CHECKS[rule["check_type"]](cfgs, rule)
 
     findings.sort(key=lambda f: (SEVERITIES.index(f.severity), f.device, f.rule_id, f.line or 0))
     rows = [asdict(f) for f in findings]
-    if not show_secrets:
+    if show_secrets:
+        for r in rows:
+            r["decoded"] = decoded(r["evidence"])
+    else:
         for r in rows:
             r["evidence"] = redact(r["evidence"])
             r["parent"] = redact(r["parent"]) if r["parent"] else None
@@ -678,7 +884,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("config", type=Path, nargs="+", help="config file(s) or folder(s)")
     ap.add_argument("-r", "--rules", type=Path, default=Path(__file__).resolve().parent / "rules" / "ios_xe.json")
     ap.add_argument("-b", "--baseline", type=Path, help="known-good config or folder, matched by hostname")
-    ap.add_argument("-f", "--format", choices=["text", "json", "csv"], default="text")
+    ap.add_argument("-f", "--format", choices=["text", "json", "csv", "fixes"], default="text")
     ap.add_argument("-o", "--output", type=Path, help="write here instead of stdout (created owner-only)")
     ap.add_argument("--min-severity", type=str.upper, choices=SEVERITIES, default="LOW")
     ap.add_argument("--fail-on", type=str.upper, choices=SEVERITIES, help="exit 1 if a misconfig is this bad or worse")
@@ -697,7 +903,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     cut = SEVERITIES.index(args.min_severity)
     rep["findings"] = [f for f in rep["findings"] if SEVERITIES.index(f["severity"]) <= cut]
 
-    text = {"text": render_text, "csv": render_csv, "json": lambda r: json.dumps(r, indent=2) + "\n"}[args.format](rep)
+    text = {"text": render_text, "csv": render_csv, "fixes": lambda r: render_fixes(r, doc), "json": lambda r: json.dumps(r, indent=2) + "\n"}[args.format](rep)
     if args.output:
         fd = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:

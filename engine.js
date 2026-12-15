@@ -3,7 +3,7 @@
 (function (root) {
 "use strict";
 
-const VERSION = "0.1.0";
+const VERSION = "0.2.0";
 const SEVERITIES = ["CRITICAL", "HIGH", "MEDIUM", "LOW"];
 class InputError extends Error {}
 const cache = new Map();
@@ -151,6 +151,13 @@ function redact(text) {
   return text.replace(FALLBACK, "$1<redacted>").replace(URL_CREDS, "$1<redacted>@");
 }
 
+function decoded(text) {   // what a type 7 value on this line says, if printable
+  const hit = matchSecret(text);
+  if (!hit || hit[1].groups.t !== "7") return null;
+  const plain = decodeType7(hit[1].groups.v);
+  return plain && /^[ -~]+$/.test(plain) ? plain : null;
+}
+
 // ---- rules -----------------------------------------------------------------
 const any = (lines, p) => lines.some(l => rx(p).test(l.text));
 const clauseTrue = (c, cfg, block) =>
@@ -164,7 +171,7 @@ function finding(rule, device, file, ln, detail, evidence) {
   return { rule_id: rule.rule_id, title: rule.title, kind: rule.kind, category: rule.category, severity: rule.severity,
     mitre: rule.mitre, device, file, line: ln ? ln.num : null, parent: ln && ln.parent ? ln.parent.text : null,
     evidence: evidence || (ln ? ln.text : "(not present in config)"), detail: detail || null,
-    remediation: rule.remediation, new: null };
+    remediation: rule.remediation, decoded: null, new: null };
 }
 function evaluate(cfg, doc) {
   const out = [], found = secrets(cfg), known = new Set(doc.known_values.map(v => v.toLowerCase()));
@@ -307,6 +314,107 @@ function staticRouteLoops(cfgs, rule) {
   return [...loops.values()];
 }
 
+function addresses(cfgs) {
+  const out = [];
+  for (const cfg of cfgs) for (const line of cfg.lines) {
+    const m = /^ip address ([\d.]+) ([\d.]+)/.exec(line.text);
+    if (!(m && line.parent && !line.parent.has("^shutdown$"))) continue;
+    try { out.push({ cfg, vrf: vrfOf(line.parent), ip: ip(m[1]), net: network(m[1], m[2]), line, intf: after1(line.parent.text) }); }
+    catch (e) { if (!(e instanceof RangeError)) throw e; }
+  }
+  return out;
+}
+const after1 = t => t.slice(t.indexOf(" ") + 1);
+const where = a => `${a.cfg.hostname}:${a.line.num} ${a.intf}`;
+const inVrf = v => v ? ` in vrf ${v}` : "";
+const netStr = n => `${ipStr(n.lo)}/${n.len}`;
+const hostCount = list => new Set(list.map(a => a.cfg.hostname)).size;
+function group(list, key) {
+  const m = new Map();
+  for (const x of list) { const k = key(x); if (!m.has(k)) m.set(k, []); m.get(k).push(x); }
+  return [...m.values()];
+}
+const fleet = (rule, detail, evidence) => finding(rule, "(fleet)", "", null, detail, evidence);
+
+function duplicateIps(cfgs, rule) {
+  return group(addresses(cfgs), a => a.vrf + "|" + a.ip).filter(u => hostCount(u) > 1)
+    .sort((a, b) => cmp(a[0].vrf, b[0].vrf) || a[0].ip - b[0].ip)
+    .map(u => fleet(rule, u.map(where).join(", "), ipStr(u[0].ip) + inVrf(u[0].vrf)));
+}
+function subnetOverlaps(cfgs, rule) {
+  const out = [];
+  let outer = [];
+  for (const uses of group(addresses(cfgs).filter(a => a.net.len < 32), a => `${a.vrf}|${a.net.lo}|${a.net.len}`)
+    .sort(([a], [b]) => cmp(a.vrf, b.vrf) || a.net.lo - b.net.lo || a.net.len - b.net.len)) {
+    const { vrf, net } = uses[0];
+    outer = outer.filter(([o]) => o.vrf === vrf && net.lo >= o.net.lo && net.hi <= o.net.hi);
+    for (const theirs of outer) if (hostCount(theirs.concat(uses)) > 1)
+      out.push(fleet(rule, theirs.concat(uses).map(where).join(", "), `${netStr(net)} sits inside ${netStr(theirs[0].net)}${inVrf(vrf)}`));
+    outer.push(uses);
+  }
+  return out;
+}
+
+function vlanSet(intf) {   // no statement means every VLAN
+  const range = (a, b) => { const s = new Set(); for (let v = Math.max(a, 1); v <= Math.min(b, 4094); v++) s.add(v); return s; };
+  let out = null;
+  for (const c of intf.children) {
+    const m = /^switchport trunk allowed vlan (?:(add|except) )?(\S+)$/.exec(c.text);
+    if (!m) continue;
+    if (m[2] === "all" || m[2] === "none") { out = m[2] === "all" ? range(1, 4094) : new Set(); continue; }
+    const ids = new Set();
+    for (const part of m[2].split(",")) { const r = /^(\d{1,4})(?:-(\d{1,4}))?$/.exec(part); if (r) for (const v of range(+r[1], +(r[2] || r[1]))) ids.add(v); }
+    out = m[1] === "add" ? new Set([...(out || []), ...ids]) : m[1] === "except" ? minus(range(1, 4094), ids) : ids;
+  }
+  return out || range(1, 4094);
+}
+const minus = (a, b) => new Set([...a].filter(v => !b.has(v)));
+function vlanText(ids) {
+  const runs = [];
+  for (const v of [...ids].sort((a, b) => a - b)) { const l = runs[runs.length - 1]; if (l && v === l[1] + 1) l[1] = v; else runs.push([v, v]); }
+  return runs.map(([a, b]) => a === b ? `${a}` : `${a}-${b}`).join(",");
+}
+function trunkPairs(cfgs) {   // trunks whose descriptions name each other, one port per side
+  const names = new Map(), hosts = new Set(cfgs.map(c => c.hostname.toLowerCase()));
+  if (hosts.size !== cfgs.length) return [];
+  for (const cfg of cfgs) for (const ln of cfg.top) {
+    if (!ln.text.startsWith("interface ") || ln.has("^shutdown$") || ln.has("^channel-group ") || !ln.has("^switchport mode trunk$")) continue;
+    const words = new Set(), me = cfg.hostname.toLowerCase();
+    for (const c of ln.children) if (c.text.startsWith("description "))
+      for (const w of c.text.slice(12).toLowerCase().match(/[a-z0-9_.-]+/g) || []) words.add(w.replace(/^[._-]+|[._-]+$/g, ""));
+    for (const peer of words) if (hosts.has(peer) && peer !== me) {
+      const k = JSON.stringify([me, peer]);
+      if (!names.has(k)) names.set(k, { a: me, b: peer, ends: [] });
+      names.get(k).ends.push([cfg, ln]);
+    }
+  }
+  return [...names.values()].sort((x, y) => cmp(x.a, y.a) || cmp(x.b, y.b)).flatMap(({ a, b, ends }) => {
+    const back = names.get(JSON.stringify([b, a]));
+    return a < b && ends.length === 1 && back && back.ends.length === 1 ? [[...ends[0], ...back.ends[0]]] : [];
+  });
+}
+function trunkDiff(ca, la, cb, lb) {
+  const a = vlanSet(la), b = vlanSet(lb);
+  const native = ln => { for (const c of ln.children) { const m = /^switchport trunk native vlan (\d+)$/.exec(c.text); if (m) return m[1]; } return "1"; };
+  const diff = [[ca, minus(a, b)], [cb, minus(b, a)]].filter(([, x]) => x.size).map(([c, x]) => `only ${c.hostname} allows ${vlanText(x)}`);
+  if (native(la) !== native(lb)) diff.push(`native VLAN ${native(la)} on ${ca.hostname}, ${native(lb)} on ${cb.hostname}`);
+  return diff.join("; ");
+}
+const trunkMismatches = (cfgs, rule) => trunkPairs(cfgs).map(p => [trunkDiff(...p), p]).filter(([d]) => d)
+  .map(([d, [ca, la, cb, lb]]) => fleet(rule, d, `${ca.hostname}:${la.num} ${after1(la.text)} to ${cb.hostname}:${lb.num} ${after1(lb.text)}`));
+
+const FLEET_CHECKS = { secret_reuse: secretReuse, static_route_loop: staticRouteLoops, duplicate_ip: duplicateIps,
+  subnet_overlap: subnetOverlaps, trunk_mismatch: trunkMismatches };
+
+// Links the configs imply: shared subnets, and trunks that name each other. Browser only, used by show topology.
+function topology(cfgs) {
+  const links = trunkPairs(cfgs).map(([ca, la, cb, lb]) =>
+    ({ ends: [[ca.hostname, after1(la.text)], [cb.hostname, after1(lb.text)]], via: "trunk", issue: trunkDiff(ca, la, cb, lb) ? "VLAN mismatch" : "" }));
+  for (const u of group(addresses(cfgs).filter(a => a.net.len < 32), a => `${a.vrf}|${a.net.lo}|${a.net.len}`).filter(u => hostCount(u) > 1))
+    links.push({ ends: u.map(a => [a.cfg.hostname, a.intf]), via: netStr(u[0].net) + inVrf(u[0].vrf), issue: new Set(u.map(a => a.ip)).size < u.length ? "duplicate IP" : "" });
+  return links;
+}
+
 // ---- baseline --------------------------------------------------------------
 function drift(oldC, newC) {
   const a = new Map(oldC.lines.map(l => [l.key(), l])), b = new Map(newC.lines.map(l => [l.key(), l])), rows = [];
@@ -340,13 +448,12 @@ function buildReport(cfgs, doc, base, errors, rulesFile, showSecrets) {
     findings.push(...mine);
     if (names.filter(n => n === c.hostname).length > 1) c.warnings.push("hostname appears in more than one file; cross-device results may be wrong");
   }
-  if (cfgs.length > 1) for (const rule of doc.rules) {
-    if (rule.check_type === "secret_reuse") findings.push(...secretReuse(cfgs, rule));
-    else if (rule.check_type === "static_route_loop") findings.push(...staticRouteLoops(cfgs, rule));
-  }
+  if (cfgs.length > 1) for (const rule of doc.rules)
+    if (FLEET_CHECKS[rule.check_type]) findings.push(...FLEET_CHECKS[rule.check_type](cfgs, rule));
   findings.sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity)
     || cmp(a.device, b.device) || cmp(a.rule_id, b.rule_id) || (a.line || 0) - (b.line || 0));
-  if (!showSecrets) {
+  if (showSecrets) for (const f of findings) f.decoded = decoded(f.evidence);
+  else {
     for (const f of findings) { f.evidence = redact(f.evidence); f.parent = f.parent && redact(f.parent); }
     for (const r of changes || []) { r.text = redact(r.text); r.parent = r.parent && redact(r.parent); }
   }
@@ -356,6 +463,45 @@ function buildReport(cfgs, doc, base, errors, rulesFile, showSecrets) {
     errors: errors || [], findings, drift: changes };
 }
 
-const api = { VERSION, SEVERITIES, InputError, parse, redact, buildReport };
+// ---- fixes -----------------------------------------------------------------
+function fixLines(f, rule) {   // {text, tier, check, risk}, or null when the answer is to investigate
+  for (const fix of rule.fix || []) {
+    const m = rx(fix.match || "^.*").exec(f.evidence);
+    if (!m) continue;
+    const text = fix.lines.map(l => l.replace(/\{(\w+)\}/g, (_, k) => k === "block" ? f.parent || f.evidence : m[+k] || "")).join("\n");
+    const check = fix.precheck || rule.precheck || "", risk = fix.risk_note || rule.risk_note || "";
+    return { text, tier: rule.fix_tier, check, risk: (text.includes("<redacted>") ? "Secrets are masked, so unmask them to fill this in. " : "") + risk };
+  }
+  return null;
+}
+function renderFixes(rep, doc) {
+  const rules = new Map(doc.rules.map(r => [r.rule_id, r])), out = [];
+  for (const device of new Set(rep.devices.map(d => d.hostname))) {
+    const safe = new Set(), verify = new Map(), look = [], done = new Set();
+    for (const f of rep.findings.filter(f => f.device === device)) {
+      const fix = fixLines(f, rules.get(f.rule_id));
+      if (!fix) look.push(`! [${f.severity}] ${f.title} (${f.line ? `line ${f.line}, ` : ""}${f.rule_id})`);
+      else if (fix.tier === "safe" && !fix.text.includes("<redacted>")) safe.add(fix.text);
+      else if (!done.has(fix.text)) {
+        done.add(fix.text);
+        const k = JSON.stringify([f.rule_id, fix.check, fix.risk]);
+        if (!verify.has(k)) verify.set(k, { title: `[${f.severity}] ${f.title}`, check: fix.check, risk: fix.risk, blocks: [] });
+        verify.get(k).blocks.push(fix.text);
+      }
+    }
+    out.push(`! vlan1 fixes for ${device}`, "! Review every line. Nothing here saves the config.", "!", "! TIER 1: SAFE / NON-DISRUPTIVE");
+    if (safe.size) out.push("configure terminal", ...[...safe].join("\n").split("\n"), "end");
+    else out.push("! None for this device.");
+    if (verify.size) {
+      out.push("!", "! TIER 2: CHECK FIRST (commented out: can cut access, drop traffic or needs a value from you)");
+      for (const g of verify.values()) out.push("!", `! ${g.title}`, `! CHECK: ${g.check}`, `! RISK: ${g.risk}`, ...g.blocks.join("\n").split("\n").map(l => "! " + l));
+    }
+    if (look.length) out.push("!", "! INVESTIGATE: no command offered, because it needs a decision or removing it can destroy evidence", ...look);
+    out.push("");
+  }
+  return out.join("\n");
+}
+
+const api = { VERSION, SEVERITIES, InputError, parse, redact, decoded, buildReport, topology, fixLines, renderFixes };
 if (typeof module !== "undefined" && module.exports) module.exports = api; else root.Vlan1 = api;
 })(this);

@@ -67,7 +67,7 @@ FIRES = {
 
 class Rules(unittest.TestCase):
     def test_every_rule_fires(self):
-        fleet = {"IOS-CRED-005", "IOS-LOOP-010"}   # covered in Fleet below
+        fleet = {"IOS-CRED-005", "IOS-LOOP-010", "IOS-NET-001", "IOS-NET-002", "IOS-NET-003"}   # covered in Fleet below
         self.assertEqual({"IOS-" + k for k in FIRES} | fleet, {r["rule_id"] for r in DOC["rules"]})
         for rid, body in FIRES.items():
             with self.subTest(rid):
@@ -84,9 +84,10 @@ class Rules(unittest.TestCase):
 
     def test_bad_rules_rejected(self):
         good = {"rule_id": "X", "title": "t", "kind": "lead", "category": "c", "severity": "LOW", "mitre": [],
-                "check_type": "line", "pattern": "^x", "remediation": "r"}
+                "check_type": "line", "pattern": "^x", "remediation": "r", "fix_tier": "investigate"}
         for change in ({"pattern": "("}, {"severity": "BAD"}, {"patern": "x"}, {"pattern": r"^\s+x"},
-                       {"check_type": "nope"}, {"mitre": ["1234"]}):
+                       {"check_type": "nope"}, {"mitre": ["1234"]}, {"fix_tier": "safe"}, {"fix_tier": "verify", "fix": [{"lines": ["x"]}]},
+                       {"fix_tier": "safe", "kind": "misconfig", "fix": [{"lines": ["x <Y>"]}]}, {"fix_tier": "safe", "fix": [{"lines": ["x"]}]}):
             with self.subTest(change), tempfile.TemporaryDirectory() as d:
                 p = Path(d) / "r.json"
                 p.write_text(json.dumps({"rules": [{**good, **change}]}))
@@ -144,7 +145,7 @@ class Secrets(unittest.TestCase):
             with self.subTest(ln):
                 self.assertNotIn(s, audit.redact(ln))
         a, b = cfg("".join(ln + "\n" for ln in lines)), cfg("")
-        for fmt in (json.dumps, audit.render_text, audit.render_csv):
+        for fmt in (json.dumps, audit.render_text, audit.render_csv, lambda r: audit.render_fixes(r, DOC)):
             self.assertNotIn(s, fmt(audit.build_report([a], DOC, [b])))
             self.assertNotIn(s, fmt(audit.build_report([b], DOC, [a])))
 
@@ -182,6 +183,81 @@ class Fleet(unittest.TestCase):
         hits = [f for f in rep["findings"] if f["rule_id"] == "IOS-CRED-005"]
         self.assertEqual(len(hits), 1)
         self.assertEqual(hits[0]["detail"], "A:5 (login), B:5 (login)")   # locations must survive redaction
+
+
+    def fleet_ids(self, *bodies):
+        cfgs = [cfg(b, f"r{n}.cfg", f"R{n}") for n, b in enumerate(bodies, 1)]
+        return {f["rule_id"]: f for f in audit.build_report(cfgs, DOC)["findings"] if f["device"] == "(fleet)"}
+
+    def test_addresses(self):
+        def vlan(addr, mask, extra=""):
+            return f"interface Vlan20\n{extra} ip address {addr} {mask}\n"
+        a = vlan("10.2.0.1", "255.255.255.0")
+        self.assertIn("IOS-NET-001", self.fleet_ids(a, a))
+        self.assertNotIn("IOS-NET-002", self.fleet_ids(a, a))
+        self.assertEqual(self.fleet_ids(a, vlan("10.2.0.2", "255.255.255.0")), {})
+        self.assertEqual(self.fleet_ids(a, vlan("10.2.0.1", "255.255.255.0", " vrf forwarding RED\n")), {})
+        self.assertEqual(self.fleet_ids(a, a + " shutdown\n"), {})
+        self.assertEqual(self.fleet_ids(a, vlan("10.2.0.9", "255.255.255.255")), {})
+        self.assertIn("IOS-NET-002", self.fleet_ids(a, vlan("10.2.0.2", "255.255.255.128")))
+
+    def test_trunks(self):
+        def trunk(peer, vlans, port=1):
+            return f"interface Te1/{port}\n description to {peer}\n switchport mode trunk\n switchport trunk allowed vlan {vlans}\n"
+        a = trunk("R2", "10,20-22")
+        self.assertEqual(self.fleet_ids(a, trunk("R1", "10,20,21,22")), {})
+        self.assertEqual(self.fleet_ids(a, trunk("R1", "10,20") + " switchport trunk allowed vlan add 21-22\n"), {})
+        self.assertEqual(self.fleet_ids(a, trunk("R1", "10,20,30"))["IOS-NET-003"]["detail"], "only R1 allows 21-22; only R2 allows 30")
+        self.assertIn("native", self.fleet_ids(a, trunk("R1", "10,20-22") + " switchport trunk native vlan 9\n")["IOS-NET-003"]["detail"])
+        self.assertEqual(self.fleet_ids(a, trunk("R1", "5") + trunk("R1", "6", 2)), {}, "two candidates: do not guess")
+
+
+class Fixes(unittest.TestCase):
+    def fixes(self, body, show=False):
+        return audit.render_fixes(audit.build_report([cfg(body)], DOC, show_secrets=show), DOC)
+
+    @staticmethod
+    def live(text):
+        return [ln for ln in text.splitlines() if ln and not ln.startswith("!")]
+
+    def test_ready_block_is_only_safe_commands(self):
+        allowed = ("configure terminal", "end", "line ", " exec-timeout", "no service ", "spanning-tree loopguard default",
+                   "logging ", "service timestamps ")
+        for rid, body in FIRES.items():
+            with self.subTest(rid):
+                for show in (False, True):
+                    for ln in self.live(self.fixes(body, show)):
+                        self.assertTrue(ln.startswith(allowed), ln)
+                        self.assertNotIn("<", ln)
+
+    def test_hunt_evidence_is_never_removed(self):
+        text = self.fixes("username cisco_support privilege 15 secret 9 $9$x\ninterface Tunnel7\n ip address 10.7.7.1 255.255.255.252\n")
+        self.assertNotIn("no username", text)
+        self.assertNotIn("no interface", text)
+        self.assertIn("INVESTIGATE", text)
+
+    def test_masked_secret_is_held_and_unmasked_is_filled(self):
+        self.assertNotIn("sekrit", self.fixes("snmp-server community sekrit RO\n"))
+        self.assertIn("! no snmp-server community sekrit", self.fixes("snmp-server community sekrit RO\n", True))
+
+    def test_lockout_rules_are_verify_with_check_and_risk(self):
+        tier = {r["rule_id"][4:]: r["fix_tier"] for r in DOC["rules"]}
+        for rid in ("CRED-001", "CRED-002", "CRED-003", "CRED-006", "MGMT-003", "MGMT-004", "MGMT-005", "MGMT-010", "MGMT-011",
+                    "L2-001", "L2-002", "LOOP-003"):
+            self.assertEqual(tier[rid], "verify", rid)
+        text = self.fixes("line vty 0 4\n transport input telnet\n")
+        self.assertIn("! CHECK: show ip ssh\n! RISK: Locks you out", text)
+        self.assertTrue(all(tier[r["rule_id"][4:]] == "investigate" for r in DOC["rules"] if r["category"] == "hunt"))
+
+    def test_fixing_the_ready_block_clears_those_findings(self):
+        self.assertNotIn("IOS-MGMT-008", ids("line con 0\n exec-timeout 10 0\n"))
+
+    def test_decoded_only_when_shown(self):
+        body = "enable password 7 0822455D0A16\n"
+        for show, want in ((False, None), (True, "cisco")):
+            rep = audit.build_report([cfg(body)], DOC, show_secrets=show)
+            self.assertEqual(next(f["decoded"] for f in rep["findings"] if f["rule_id"] == "IOS-CRED-001"), want)
+            self.assertEqual("cisco" in audit.render_text(rep), show)
 
 
 class Baseline(unittest.TestCase):
