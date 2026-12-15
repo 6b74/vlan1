@@ -71,10 +71,15 @@ function refresh() {   // everything outside the view: context strip, faceplate,
   const item = (k, v, run, cls) => { const d = el("span", "ctx"); d.append(el("span", "dim", k + " "), run ? el("button", "link " + (cls || ""), v, { run }) : el("span", cls || "", v)); return d; };
   const ctx = [];
   if (!S.cfgs.length) ctx.push(item("Device", "none loaded"));
-  else ctx.push(item("Device", S.cfgs.length === 1 ? `${S.cfgs[0].hostname} (${plural(S.cfgs[0].lines.length, "active line")})` : `${S.cfgs.length} loaded`, "show devices"));
+  else {   // the device being looked at: from the open finding, or from a view of one device
+    const arg = S.view && ["show running-config", "show remediation"].includes(S.view.name) ? resolve(S.view.text.split("|")[0]).args[0] : null;
+    const c = S.cfgs.length === 1 ? S.cfgs[0] : (cur && S.cfgs.find(c => c.hostname === cur.device)) || (arg && findDevice(arg)) || (name === "show running-config" && S.cfgs[0]) || null;
+    ctx.push(item("Device", c ? `${c.hostname} (${c.lines.length} active of ${plural(total(c), "line")})` : `all ${S.cfgs.length}`, "show devices"));
+    if (c && S.cfgs.length > 1) ctx.push(item("Loaded", String(S.cfgs.length), "show devices"));
+  }
   const based = S.cfgs.filter(c => S.base.some(b => b.hostname === c.hostname)).length;
   ctx.push(item("Baseline", !S.base.length ? "none" : S.cfgs.length > 1 ? `${based} of ${S.cfgs.length}` : "loaded", S.base.length && S.cfgs.length ? "show drift" : "load baseline"));
-  ctx.push(item("Secrets", S.enabled ? "visible" : "masked", S.enabled ? "disable" : "enable", S.enabled ? "HIGH" : ""));
+  ctx.push(item("Secrets", S.enabled ? "unmasked" : "masked", S.enabled ? "disable" : "enable", S.enabled ? "HIGH" : ""));
   if (S.cfgs.length) ctx.push(item("View", (name.replace(/^show /, "") || "start") + (cur ? ` > #${cur.n} ${short(cur.f.rule_id)}` : "")));
   $("context").replaceChildren(...ctx);
 
@@ -105,7 +110,7 @@ function refresh() {   // everything outside the view: context strip, faceplate,
   const groups = S.cfgs.length
     ? [[tab("Findings", "show findings"), tab("Config", "show running-config"), ...(S.report.drift ? [tab("Changes", "show drift")] : []), ...(S.cfgs.length > 1 ? [tab("Topology", "show topology")] : []), tab("Fixes", "show remediation")],
        [key("Load config", "load"), key("Load baseline", "load baseline")],
-       [key(S.enabled ? "Secrets: visible" : "Secrets: masked", S.enabled ? "disable" : "enable", { pressed: S.enabled, cls: S.enabled ? "warn" : "" })],
+       [key(S.enabled ? "Secrets: unmasked" : "Secrets: masked", S.enabled ? "disable" : "enable", { pressed: S.enabled, cls: S.enabled ? "warn" : "" })],
        [key("Export CSV", "copy findings csv"), tab("Help", "help")]]
     : [[key("Load config", "load", { cls: "first" }), key("Try a sample", "load sample")], [tab("Help", "help")]];
   $("keys").replaceChildren(...groups.map(g => { const d = el("div", "keygroup"); d.append(...g); return d; }));
@@ -227,11 +232,12 @@ function findingRows(g, at) {
   }
   if (g.hits.length > 10) rows.push(line(dim(`and ${g.hits.length - 10} more, marked in `), link("the config", `show running-config ${g.device}`)));
   rows.push(line(""), line(bright(f.kind === "lead" ? "Check: " : "Fix: "), f.remediation));
-  const fixes = new Map(g.hits.map(h => E.fixLines(h, RULES.get(f.rule_id))).filter(([t]) => t));
+  const fixes = new Map(g.hits.map(h => E.fixLines(h, RULES.get(f.rule_id))).filter(Boolean).map(x => [x.text, x]));
   if (fixes.size) {
-    const [[text, hold]] = fixes;
-    if (hold) rows.push(R("MEDIUM", `Before you paste: ${hold.trim()}`));
-    rows.push(...text.split("\n").map(t => R("paste", t)));
+    const [fix] = fixes.values();
+    if (fix.tier === "safe") rows.push(R("ok", "Tier 1: safe to paste"));
+    else rows.push(R("MEDIUM", "Tier 2: check first"), line(bright("CHECK: "), fix.check), line(bright("RISK: "), fix.risk));
+    rows.push(...fix.text.split("\n").map(t => R("paste", t)));
     if (fixes.size > 1) rows.push(line(dim(`and ${fixes.size - 1} more in `), link("the fix list", `show remediation ${g.device}`)));
   }
   if (f.mitre.length) rows.push(line(bright("ATT&CK: "), ...f.mitre.flatMap((t, i) => [i ? ", " : "", { t, href: `https://attack.mitre.org/techniques/${t.replace(".", "/")}/` }])));
@@ -355,7 +361,7 @@ const showFixes = need(args => {
   return [line(act("copy to clipboard", `copy remediation${h || " all"} clipboard`), " ", act("download", `copy remediation${h}`), ...(S.cfgs.length > 1 ? [dim("  Device: "), ...(h ? [act("all", "show remediation")] : [bright("all")]),
     ...S.cfgs.flatMap(c => [" ", c.hostname === t.host ? bright(c.hostname) : act(c.hostname, `show remediation ${c.hostname}`)])] : [])),
     line(dim(`Open findings only${skipped ? `, ${skipped} reviewed left out` : ""}. Lines starting with ! do nothing when pasted.${fleet ? ` ${plural(fleet, "cross-device finding")} need a decision, not a command.` : ""}`)), line(""),
-    ...t.text.trimEnd().split("\n").map(l => R(/^! (READY|CHECK|INVESTIGATE|Nothing is)/.test(l) ? "fixhead" : /^! \[/.test(l) ? "bright" : l.startsWith("!") ? "dim" : "add", l))];
+    ...t.text.trimEnd().split("\n").map(l => R(/^! (TIER|INVESTIGATE)/.test(l) ? "fixhead" : /^! RISK:/.test(l) ? "MEDIUM" : /^! CHECK:/.test(l) ? "check-cmd" : /^! \[/.test(l) ? "bright" : l.startsWith("!") ? "dim" : "add", l))];
 });
 const copyFixes = need(async args => {
   const clip = args.length && args[args.length - 1].length > 2 && "clipboard".startsWith(args[args.length - 1].toLowerCase());
@@ -412,7 +418,7 @@ const CMDS = [
   ["show running-config", "The config, with findings marked in place", showRun, { args: "[device]", view: 1 }],
   ["show drift", "What changed since the baseline", showDrift, { view: 1 }],
   ["show topology", "How the loaded devices connect, and where they disagree", showTopology, { view: 1 }],
-  ["show remediation", "Fix commands for open findings, risky ones commented out", showFixes, { args: "[device]", view: 1 }],
+  ["show remediation", "Fix commands in two tiers: safe, and check first", showFixes, { args: "[device]", view: 1 }],
   ["show ip interface brief", "One line per device", showSummary, { view: 1 }],
   ["show devices", "Files, hashes and last change times", showDevices, { view: 1 }],
   ["show users", "Credential and account findings", byCategory(["credentials"]), { view: 1 }],

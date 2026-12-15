@@ -464,39 +464,39 @@ function buildReport(cfgs, doc, base, errors, rulesFile, showSecrets) {
 }
 
 // ---- fixes -----------------------------------------------------------------
-function fixLines(f, rule) {   // [commands, reason to hold them back]
+function fixLines(f, rule) {   // {text, tier, check, risk}, or null when the answer is to investigate
   for (const fix of rule.fix || []) {
     const m = rx(fix.match || "^.*").exec(f.evidence);
     if (!m) continue;
     const text = fix.lines.map(l => l.replace(/\{(\w+)\}/g, (_, k) => k === "block" ? f.parent || f.evidence : m[+k] || "")).join("\n");
-    if (text.includes("<redacted>")) return [text, "Secrets are masked. Unmask them to fill this in. " + (fix.hold || "")];
-    return [text, fix.hold || (f.kind === "lead" ? "Confirm this lead first." : null)];
+    const check = fix.precheck || rule.precheck || "", risk = fix.risk_note || rule.risk_note || "";
+    return { text, tier: rule.fix_tier, check, risk: (text.includes("<redacted>") ? "Secrets are masked, so unmask them to fill this in. " : "") + risk };
   }
-  return [null, null];
+  return null;
 }
 function renderFixes(rep, doc) {
   const rules = new Map(doc.rules.map(r => [r.rule_id, r])), out = [];
   for (const device of new Set(rep.devices.map(d => d.hostname))) {
-    const ready = new Set(), held = new Map(), look = [], done = new Set();
+    const safe = new Set(), verify = new Map(), look = [], done = new Set();
     for (const f of rep.findings.filter(f => f.device === device)) {
-      const [text, hold] = fixLines(f, rules.get(f.rule_id));
-      if (text === null) look.push(`! [${f.severity}] ${f.title} (${f.line ? `line ${f.line}, ` : ""}${f.rule_id})`);
-      else if (hold === null) ready.add(text);
-      else if (!done.has(text)) {
-        done.add(text);
-        const k = f.rule_id + "|" + hold;
-        if (!held.has(k)) held.set(k, { title: `[${f.severity}] ${f.title}`, why: hold, blocks: [] });
-        held.get(k).blocks.push(text);
+      const fix = fixLines(f, rules.get(f.rule_id));
+      if (!fix) look.push(`! [${f.severity}] ${f.title} (${f.line ? `line ${f.line}, ` : ""}${f.rule_id})`);
+      else if (fix.tier === "safe" && !fix.text.includes("<redacted>")) safe.add(fix.text);
+      else if (!done.has(fix.text)) {
+        done.add(fix.text);
+        const k = JSON.stringify([f.rule_id, fix.check, fix.risk]);
+        if (!verify.has(k)) verify.set(k, { title: `[${f.severity}] ${f.title}`, check: fix.check, risk: fix.risk, blocks: [] });
+        verify.get(k).blocks.push(fix.text);
       }
     }
-    out.push(`! vlan1 fixes for ${device}`, "! Review every line. Nothing here saves the config.", "!");
-    if (ready.size) out.push("! READY TO PASTE", "configure terminal", ...[...ready].join("\n").split("\n"), "end");
-    else out.push("! Nothing is safe to paste without checking first.");
-    if (held.size) {
-      out.push("!", "! CHECK FIRST: commented out because each can cut access, drop traffic or needs a value from you");
-      for (const g of held.values()) out.push("!", `! ${g.title}`, `!   ${g.why.trim()}`, ...g.blocks.join("\n").split("\n").map(l => "! " + l));
+    out.push(`! vlan1 fixes for ${device}`, "! Review every line. Nothing here saves the config.", "!", "! TIER 1: SAFE / NON-DISRUPTIVE");
+    if (safe.size) out.push("configure terminal", ...[...safe].join("\n").split("\n"), "end");
+    else out.push("! None for this device.");
+    if (verify.size) {
+      out.push("!", "! TIER 2: CHECK FIRST (commented out: can cut access, drop traffic or needs a value from you)");
+      for (const g of verify.values()) out.push("!", `! ${g.title}`, `! CHECK: ${g.check}`, `! RISK: ${g.risk}`, ...g.blocks.join("\n").split("\n").map(l => "! " + l));
     }
-    if (look.length) out.push("!", "! INVESTIGATE: no command offered, because removing it can destroy evidence or break a real service", ...look);
+    if (look.length) out.push("!", "! INVESTIGATE: no command offered, because it needs a decision or removing it can destroy evidence", ...look);
     out.push("");
   }
   return out.join("\n");

@@ -281,7 +281,9 @@ class Finding:
     new: Optional[bool] = None   # set only when a baseline was supplied
 
 
-COMMON = {"rule_id", "title", "kind", "category", "severity", "mitre", "check_type", "remediation", "when", "unless", "fix"}
+COMMON = {"rule_id", "title", "kind", "category", "severity", "mitre", "check_type", "remediation", "when", "unless",
+          "fix", "fix_tier", "precheck", "risk_note"}
+OPTIONAL = {"when", "unless", "fix", "precheck", "risk_note"}
 CHECKS = {   # check_type: (required keys, optional keys)
     "line": ({"pattern"}, {"parent", "any_depth"}),
     "missing": ({"pattern"}, set()),
@@ -310,7 +312,7 @@ def load_rules(path: Path) -> dict[str, Any]:
             errors.append(f"{rid}: unknown check_type {r.get('check_type')!r}")
             continue
         need, optional = CHECKS[r["check_type"]]
-        missing = (COMMON - {"when", "unless", "fix"} | need) - r.keys()
+        missing = (COMMON - OPTIONAL | need) - r.keys()
         extra = r.keys() - COMMON - need - optional
         if missing:
             errors.append(f"{rid}: missing {sorted(missing)}")
@@ -326,11 +328,19 @@ def load_rules(path: Path) -> dict[str, Any]:
             if clause.keys() - {"global", "child", "any"}:
                 errors.append(f"{rid}: unknown clause keys {sorted(clause)}")
             pats += [p for group in clause.values() for p in group]
-        for fix in r.get("fix", []):
-            if fix.keys() - {"match", "lines", "hold"} or not fix.get("lines"):
-                errors.append(f"{rid}: fix needs lines, and only takes match and hold besides")
-            if "hold" not in fix and any("<" in ln for ln in fix.get("lines", [])):
-                errors.append(f"{rid}: a fix with a <PLACEHOLDER> must have a hold reason")
+        tier, fixes = r.get("fix_tier"), r.get("fix", [])
+        if tier not in ("safe", "verify", "investigate") or bool(fixes) == (tier == "investigate"):
+            errors.append(f"{rid}: fix_tier must be safe or verify with a fix, or investigate without one")
+        if tier == "safe" and r.get("kind") == "lead":
+            errors.append(f"{rid}: a lead needs an analyst first, so its fix cannot be safe")
+        for fix in fixes:
+            if fix.keys() - {"match", "lines", "precheck", "risk_note"} or not fix.get("lines"):
+                errors.append(f"{rid}: fix needs lines, and only takes match, precheck and risk_note besides")
+            check, risk = (fix.get(k) or r.get(k) for k in ("precheck", "risk_note"))
+            if tier == "verify" and not (risk and (check or "").startswith("show ")):
+                errors.append(f"{rid}: a verify fix needs a precheck show command and a risk_note")
+            if tier == "safe" and (check or risk or any("<" in ln for ln in fix.get("lines", []))):
+                errors.append(f"{rid}: a safe fix cannot carry a precheck, a risk_note or a <PLACEHOLDER>")
             pats += [fix["match"]] if "match" in fix else []
         for p in pats:
             if p.startswith(r"^\s"):
@@ -736,51 +746,50 @@ def render_text(rep: dict[str, Any]) -> str:
     return "\n".join(out) + "\n"
 
 
-def fix_lines(f: dict[str, Any], rule: dict[str, Any]) -> tuple[Optional[str], Optional[str]]:
-    """(commands, reason to hold them back). No reason means safe to paste as is."""
+def fix_lines(f: dict[str, Any], rule: dict[str, Any]) -> Optional[dict[str, str]]:
+    """The commands for one finding with their tier, or None when the answer is to investigate."""
     for fix in rule.get("fix", []):
         m = re.search(fix.get("match", "^.*"), f["evidence"], re.I)
         if m:
             vals = {"block": f["parent"] or f["evidence"], **{str(n): m[n] or "" for n in range(m.re.groups + 1)}}
             text = "\n".join(re.sub(r"\{(\w+)\}", lambda k: vals[k[1]], ln) for ln in fix["lines"])
+            check, risk = (fix.get(k) or rule.get(k) or "" for k in ("precheck", "risk_note"))
             if "<redacted>" in text:
-                return text, "Secrets are masked. Unmask them to fill this in. " + fix.get("hold", "")
-            return text, fix.get("hold") or ("Confirm this lead first." if f["kind"] == "lead" else None)
-    return None, None
+                risk = "Secrets are masked, so unmask them to fill this in. " + risk
+            return {"text": text, "tier": rule["fix_tier"], "check": check, "risk": risk}
+    return None
 
 
 def render_fixes(rep: dict[str, Any], doc: dict[str, Any]) -> str:
-    """Per-device paste block. Anything that could cut access, drop a port or needs a value stays commented out."""
+    """Per-device paste block. Only tier 1 is live. Tier 2 stays commented out next to its check and risk."""
     rules = {r["rule_id"]: r for r in doc["rules"]}
     out: list[str] = []
     for device in dict.fromkeys(d["hostname"] for d in rep["devices"]):
-        ready: dict[str, None] = {}
-        held: dict[tuple[str, str], dict[str, Any]] = {}
+        safe: dict[str, None] = {}
+        verify: dict[tuple[str, str, str], dict[str, Any]] = {}
         look: list[str] = []
         done: set[str] = set()
         for f in (f for f in rep["findings"] if f["device"] == device):
-            text, hold = fix_lines(f, rules[f["rule_id"]])
-            if text is None:
+            fix = fix_lines(f, rules[f["rule_id"]])
+            if fix is None:
                 where = f"line {f['line']}, " if f["line"] else ""
                 look.append(f"! [{f['severity']}] {f['title']} ({where}{f['rule_id']})")
-            elif hold is None:
-                ready[text] = None
-            elif text not in done:
-                done.add(text)
-                g = held.setdefault((f["rule_id"], hold), {"title": f"[{f['severity']}] {f['title']}", "why": hold, "blocks": []})
-                g["blocks"].append(text)
-        out += [f"! vlan1 fixes for {device}", "! Review every line. Nothing here saves the config.", "!"]
-        if ready:
-            out += ["! READY TO PASTE", "configure terminal", *"\n".join(ready).split("\n"), "end"]
-        else:
-            out.append("! Nothing is safe to paste without checking first.")
-        if held:
-            out += ["!", "! CHECK FIRST: commented out because each can cut access, drop traffic or needs a value from you"]
-            for g in held.values():
-                out += ["!", f"! {g['title']}", f"!   {g['why'].strip()}"]
+            elif fix["tier"] == "safe" and "<redacted>" not in fix["text"]:
+                safe[fix["text"]] = None
+            elif fix["text"] not in done:
+                done.add(fix["text"])
+                g = verify.setdefault((f["rule_id"], fix["check"], fix["risk"]), {"title": f"[{f['severity']}] {f['title']}", "blocks": []})
+                g["blocks"].append(fix["text"])
+        out += [f"! vlan1 fixes for {device}", "! Review every line. Nothing here saves the config.", "!",
+                "! TIER 1: SAFE / NON-DISRUPTIVE"]
+        out += ["configure terminal", *"\n".join(safe).split("\n"), "end"] if safe else ["! None for this device."]
+        if verify:
+            out += ["!", "! TIER 2: CHECK FIRST (commented out: can cut access, drop traffic or needs a value from you)"]
+            for (_, check, risk), g in verify.items():
+                out += ["!", f"! {g['title']}", f"! CHECK: {check}", f"! RISK: {risk}"]
                 out += ["! " + ln for b in g["blocks"] for ln in b.split("\n")]
         if look:
-            out += ["!", "! INVESTIGATE: no command offered, because removing it can destroy evidence or break a real service", *look]
+            out += ["!", "! INVESTIGATE: no command offered, because it needs a decision or removing it can destroy evidence", *look]
         out.append("")
     return "\n".join(out)
 

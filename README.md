@@ -57,9 +57,9 @@ Capture with `terminal length 0`, then `show running-config`, through to the `en
 
 Fixes come in three groups, because a blind paste can lock you out of the device you are fixing:
 
-- **Ready to paste**: cannot cut access or drop a port.
-- **Check first**: commented out with the reason. Covers anything that can cut access, drop traffic or needs a value from you.
-- **Investigate**: hunt findings get no command, because removing a rogue account or tunnel destroys evidence.
+- **Tier 1, safe** (`fix_tier: "safe"`): live commands that cannot cut access or drop a port.
+- **Tier 2, check first** (`"verify"`): commented out, with a `CHECK:` command to run and the `RISK:` if you skip it.
+- **Investigate** (`"investigate"`): no command. Covers findings that need a decision, and hunt findings, where removing a rogue account or tunnel destroys evidence.
 
 Nothing in the output saves the config.
 
@@ -85,7 +85,7 @@ Rules live in `rules/ios_xe.json`. Patterns are case-insensitive and match text 
 | `child_missing` | A block matching `parent` has no line matching `pattern`. Shut interfaces are skipped. |
 | `secret_type` | A secret of the listed kind is stored as one of the listed types. |
 
-`fix` gives the commands, filled in from the finding with `{block}` (the parent line), `{0}` (the evidence) or `{1}` (a group in `match`). Add `hold` with a reason if it is not safe to paste blind. `when` limits where a rule applies and `unless` suppresses it. Both take `global`, `child` and `any` pattern lists. Add a triggering config to `FIRES` in the tests; the suite fails if a rule has none.
+`fix` gives the commands, filled in from the finding with `{block}` (the parent line), `{0}` (the evidence) or `{1}` (a group in `match`). `fix_tier` is required on every rule. A `verify` fix also needs a `precheck` (a `show` command) and a `risk_note`, set on the rule or on one fix. `when` limits where a rule applies and `unless` suppresses it. Both take `global`, `child` and `any` pattern lists. Add a triggering config to `FIRES` in the tests; the suite fails if a rule has none.
 
 ```
 python3 tools/build-data.py               # after any change to rules/ or samples/

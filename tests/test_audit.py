@@ -84,9 +84,10 @@ class Rules(unittest.TestCase):
 
     def test_bad_rules_rejected(self):
         good = {"rule_id": "X", "title": "t", "kind": "lead", "category": "c", "severity": "LOW", "mitre": [],
-                "check_type": "line", "pattern": "^x", "remediation": "r"}
+                "check_type": "line", "pattern": "^x", "remediation": "r", "fix_tier": "investigate"}
         for change in ({"pattern": "("}, {"severity": "BAD"}, {"patern": "x"}, {"pattern": r"^\s+x"},
-                       {"check_type": "nope"}, {"mitre": ["1234"]}):
+                       {"check_type": "nope"}, {"mitre": ["1234"]}, {"fix_tier": "safe"}, {"fix_tier": "verify", "fix": [{"lines": ["x"]}]},
+                       {"fix_tier": "safe", "kind": "misconfig", "fix": [{"lines": ["x <Y>"]}]}, {"fix_tier": "safe", "fix": [{"lines": ["x"]}]}):
             with self.subTest(change), tempfile.TemporaryDirectory() as d:
                 p = Path(d) / "r.json"
                 p.write_text(json.dumps({"rules": [{**good, **change}]}))
@@ -220,7 +221,7 @@ class Fixes(unittest.TestCase):
         return [ln for ln in text.splitlines() if ln and not ln.startswith("!")]
 
     def test_ready_block_is_only_safe_commands(self):
-        allowed = ("configure terminal", "end", "no ip http server", "line ", " exec-timeout", "no service ", "spanning-tree loopguard default",
+        allowed = ("configure terminal", "end", "line ", " exec-timeout", "no service ", "spanning-tree loopguard default",
                    "logging ", "service timestamps ")
         for rid, body in FIRES.items():
             with self.subTest(rid):
@@ -238,6 +239,15 @@ class Fixes(unittest.TestCase):
     def test_masked_secret_is_held_and_unmasked_is_filled(self):
         self.assertNotIn("sekrit", self.fixes("snmp-server community sekrit RO\n"))
         self.assertIn("! no snmp-server community sekrit", self.fixes("snmp-server community sekrit RO\n", True))
+
+    def test_lockout_rules_are_verify_with_check_and_risk(self):
+        tier = {r["rule_id"][4:]: r["fix_tier"] for r in DOC["rules"]}
+        for rid in ("CRED-001", "CRED-002", "CRED-003", "CRED-006", "MGMT-003", "MGMT-004", "MGMT-005", "MGMT-010", "MGMT-011",
+                    "L2-001", "L2-002", "LOOP-003"):
+            self.assertEqual(tier[rid], "verify", rid)
+        text = self.fixes("line vty 0 4\n transport input telnet\n")
+        self.assertIn("! CHECK: show ip ssh\n! RISK: Locks you out", text)
+        self.assertTrue(all(tier[r["rule_id"][4:]] == "investigate" for r in DOC["rules"] if r["category"] == "hunt"))
 
     def test_fixing_the_ready_block_clears_those_findings(self):
         self.assertNotIn("IOS-MGMT-008", ids("line con 0\n exec-timeout 10 0\n"))
