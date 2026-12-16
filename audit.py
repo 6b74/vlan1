@@ -26,7 +26,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 SEVERITIES = ["CRITICAL", "HIGH", "MEDIUM", "LOW"]
 CONFIG_SUFFIXES = {".cfg", ".txt", ".conf", ".config", ".log"}
 
@@ -84,7 +84,8 @@ IOS_HINT = rx(
     r"snmp-server|enable (secret|password)|username|service|aaa|vlan|spanning-tree|logging|access-list) ?"
 )
 SECTION = rx(r"^-{5,} show (.+?) -{5,}$")   # how show tech titles each command
-REMOVED = "<removed>"   # what show tech prints in place of a secret
+# What show tech, TAC and cleanup scripts leave in place of a secret. Never a value to compare or guess.
+PLACEHOLDER = rx(r"^(\*+|x{4,}|redacted|removed|sanitized|<[^<>\s]+>)$")
 NOISE = rx(r"^(Building configuration|Current configuration|Using \d+ out of|ntp clock-period)")
 BANNER = rx(r"^banner (?:motd|login|exec|incoming|prompt-timeout|slip-ppp)\s+(\^C|\S)(.*)$")
 
@@ -176,13 +177,14 @@ def parse(name: str, raw: bytes) -> Config:
 
     if any(ln.text.startswith("source template ") for ln in lines):
         warnings.append("interface templates are in use and are not expanded; check ports that use one by hand")
-    gone = sum(REMOVED in ln.text for ln in lines)
-    if gone:
-        warnings.append(f"{gone} line{'s have' if gone > 1 else ' has'} secrets shown as {REMOVED}, as show tech does by default; "
-                        "default, guessable and reused passwords were not checked there")
     host = next((ln.text.split()[1] for ln in lines if re.match(r"hostname \S", ln.text)), None)
-    return Config(name, hashlib.sha256(raw).hexdigest(), host or Path(name).stem, lines, warnings,
-                  meta.get("change"), meta.get("nvram"))
+    cfg = Config(name, hashlib.sha256(raw).hexdigest(), host or Path(name).stem, lines, warnings,
+                 meta.get("change"), meta.get("nvram"))
+    gone = blanked(cfg)
+    if gone:
+        warnings.append(f"{gone} line{'s have' if gone > 1 else ' has'} a placeholder where the secret was (show tech does this by default); "
+                        "default, guessable and reused passwords were not checked there")
+    return cfg
 
 
 # --------------------------------------------------------------------------
@@ -259,8 +261,13 @@ def secrets(cfg: Config) -> Iterator[Secret]:
             yield Secret(kind, g.get("t") or "0", g["v"], ln, g.get("u"))
 
 
+def blanked(cfg: Config) -> int:
+    """How many secrets were replaced before this config was captured."""
+    return sum(bool(PLACEHOLDER.match(s.value)) for s in secrets(cfg))
+
+
 def plaintext(s: Secret) -> Optional[str]:
-    if s.value == REMOVED:
+    if PLACEHOLDER.match(s.value):
         return None
     return s.value if s.type == "0" else decode_type7(s.value) if s.type == "7" else None
 
@@ -268,7 +275,7 @@ def plaintext(s: Secret) -> Optional[str]:
 def redact(text: str) -> str:
     hit = match_secret(text)
     if hit:
-        if hit[1]["v"] == REMOVED:
+        if PLACEHOLDER.match(hit[1]["v"]):
             return text
         start, end = hit[1].span("v")
         return text[:start] + "<redacted>" + text[end:]
@@ -485,9 +492,9 @@ def evaluate(cfg: Config, doc: dict[str, Any]) -> list[Finding]:
         elif check == "acl_undefined":
             have = defined_acls(cfg)
             for ln in cfg.lines:
-                m = next((m for p in rule["refs"] if (m := re.search(p, ln.text, re.I))), None)
-                if m and m[1] not in have and applies(rule, cfg, ln.parent or ln):
-                    add(rule, ln, f"no access list {m[1]} with any entries")
+                for m in (re.search(p, ln.text, re.I) for p in rule["refs"]):   # one line can name an IPv4 and an IPv6 list
+                    if m and m[1] not in have and applies(rule, cfg, ln.parent or ln):
+                        add(rule, ln, f"no access list {m[1]} with any entries")
         elif check == "secret_type":
             for s in found:
                 if s.kind in rule["secret_kinds"] and s.type in rule["secret_types"]:
@@ -520,7 +527,7 @@ def make_finding(rule: dict[str, Any], device: str, file: str, ln: Optional[Line
 def secret_reuse(cfgs: list[Config], rule: dict[str, Any]) -> list[Finding]:
     seen: dict[str, list[tuple[Config, Secret]]] = defaultdict(list)
     for cfg in cfgs:
-        for s in (s for s in secrets(cfg) if s.value != REMOVED):
+        for s in (s for s in secrets(cfg) if not PLACEHOLDER.match(s.value)):
             seen[plaintext(s) or f"{s.type}:{s.value}"].append((cfg, s))
     out = []
     for uses in seen.values():
@@ -893,9 +900,10 @@ def fix_lines(f: dict[str, Any], rule: dict[str, Any]) -> Optional[dict[str, Any
             check, risk = (fix.get(k) or rule.get(k) or "" for k in ("precheck", "risk_note"))
             if "<redacted>" in text:
                 risk = "Secrets are masked, so unmask them to fill this in. " + risk
-            if REMOVED in text:
+            blank = any(w != "<redacted>" and PLACEHOLDER.match(w) and w in text.split() for w in f["evidence"].split())
+            if blank:
                 risk = "This capture has its secrets removed, so fill this in from the device. " + risk
-            ready = rule["fix_tier"] == "safe" and "<redacted>" not in text and REMOVED not in text
+            ready = rule["fix_tier"] == "safe" and "<redacted>" not in text and not blank
             return {"text": text, "tier": rule["fix_tier"], "check": check, "risk": risk, "ready": ready}
     return None
 
@@ -986,8 +994,8 @@ def build_report(cfgs: list[Config], doc: dict[str, Any], base: Optional[list[Co
             else:
                 if old.hostname != c.hostname:
                     c.warnings.append(f"baseline hostname is {old.hostname}, compared anyway")
-                if any(REMOVED in ln.text for ln in c.lines) != any(REMOVED in ln.text for ln in old.lines):
-                    c.warnings.append(f"only one of this config and its baseline has secrets shown as {REMOVED}, so those lines show as changed")
+                if bool(blanked(c)) != bool(blanked(old)):
+                    c.warnings.append("only one of this config and its baseline has placeholders where its secrets were, so those lines show as changed")
                 before = {(f.rule_id, f.parent, f.evidence) for f in evaluate(old, doc)}
                 for f in mine:
                     f.new = (f.rule_id, f.parent, f.evidence) not in before

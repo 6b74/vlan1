@@ -60,7 +60,7 @@ def fuzz(seed):
         r.shuffle(rest)
         text = "".join(head + rest) + r.choice(["end\n", ""])
         if r.random() < .25:
-            text = ShowTech.wrap(text.replace("0822455D0A16", "<removed>"))
+            text = ShowTech.wrap(text.replace("0822455D0A16", r.choice(["<removed>", "****", "XXXX"])))
         return (f"r{n}.cfg", text.encode())
     fleet = [device(n) for n in range(1, r.randint(2, 5))]
     return fleet, (None if r.random() < .4 else [(n, device(int(n[1]))[1]) for n, _ in fleet[:2]]), r.random() < .5

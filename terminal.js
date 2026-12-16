@@ -534,7 +534,7 @@ function help(text) {
     if (!list.length) return [err("% Unrecognized command")];
   }
   for (const c of list) rows.push(R("help", (/^</.test(c.args || "") ? fill(`${c.name} ${c.args}`, c.name + " ") : link(`${c.name}${c.args ? " " + c.args : ""}`, c.name)), c.desc));
-  if (!q) rows.push(line(dim("Shorten anything (sh run, sh fin). Tab completes, ? helps mid-command. Filter output with | include, exclude, section or count.")),
+  if (!q) rows.push(line(dim("Shorten anything (sh run, sh fin). Tab completes, ? helps mid-command, Esc moves between the prompt and the list. Filter output with | include, exclude, section or count.")),
     line(dim("Commands with a <number> go to the prompt for you to finish. The rest run when clicked.")));
   return rows;
 }
