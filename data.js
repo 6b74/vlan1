@@ -118,6 +118,20 @@ window.VLAN1_DATA = {
       "precheck": "show running-config | section ^line",
       "risk_note": "Locks the line unless AAA or 'login local' already works on it."
      }
+    ],
+    "hunt": [
+     {
+      "match": "^snmp-server community ",
+      "url": "https://tonk.6b74.dev/net/collection.html#T1602.002",
+      "row": "SNMP Config Walk",
+      "look": "SNMP to this device from anything but your pollers. With write access, also look for TFTP leaving the device right after."
+     },
+     {
+      "match": "^(username|enable) ",
+      "url": "https://tonk.6b74.dev/net/initial_access.html#T1078.001",
+      "row": "Default Accounts",
+      "look": "Logins to this device around and before the capture. The NET row only covers web logins from outside, so check AAA logs for SSH and Telnet."
+     }
     ]
    },
    {
@@ -596,6 +610,13 @@ window.VLAN1_DATA = {
        "no snmp-server community {1}"
       ]
      }
+    ],
+    "hunt": [
+     {
+      "url": "https://tonk.6b74.dev/net/collection.html#T1602.002",
+      "row": "SNMP Config Walk",
+      "look": "SNMP to this device from anything but your pollers. With write access, also look for TFTP leaving the device right after."
+     }
     ]
    },
    {
@@ -619,6 +640,13 @@ window.VLAN1_DATA = {
       "lines": [
        "no snmp-server community {1}"
       ]
+     }
+    ],
+    "hunt": [
+     {
+      "url": "https://tonk.6b74.dev/net/collection.html#T1602.002",
+      "row": "SNMP Config Walk",
+      "look": "SNMP to this device from anything but your pollers. With write access, also look for TFTP leaving the device right after."
      }
     ]
    },
@@ -649,6 +677,13 @@ window.VLAN1_DATA = {
        "no vstack"
       ]
      }
+    ],
+    "hunt": [
+     {
+      "url": "https://tonk.6b74.dev/net/initial_access.html#T1190",
+      "row": "Cisco Smart Install (CVE-2018-0171)",
+      "look": "Any traffic to this device on TCP 4786, from inside or outside."
+     }
     ]
    },
    {
@@ -671,6 +706,13 @@ window.VLAN1_DATA = {
       "lines": [
        "no {0}"
       ]
+     }
+    ],
+    "hunt": [
+     {
+      "url": "https://tonk.6b74.dev/net/collection.html#T1602.002_1",
+      "row": "Config File Transfer",
+      "look": "TFTP (UDP 69) with this device, and who is asking for files."
      }
     ]
    },
@@ -842,6 +884,13 @@ window.VLAN1_DATA = {
        "ip dhcp snooping vlan <VLANS>",
        "ip dhcp snooping"
       ]
+     }
+    ],
+    "hunt": [
+     {
+      "url": "https://tonk.6b74.dev/net/credential.html#T1557.003_1",
+      "row": "Rogue DHCPv4 Server",
+      "look": "DHCP offers in this device's VLANs from anything but your own servers and relays."
      }
     ]
    },
@@ -1236,7 +1285,16 @@ window.VLAN1_DATA = {
     "check_type": "line",
     "pattern": "^(monitor session \\d+ (type|source|destination)|ip traffic-export )",
     "remediation": "Confirm the destination is your own sensor. ERSPAN to an unknown IP is off-box collection.",
-    "fix_tier": "investigate"
+    "fix_tier": "investigate",
+    "hunt": [
+     {
+      "match": "^monitor session \\d+ type erspan-source",
+      "url": "https://tonk.6b74.dev/net/c2.html#T1572",
+      "row": "GRE Tunnel via Device Config",
+      "peer": "^ip address (\\S+)",
+      "look": "GRE (IP protocol 47) from this device to {peer}. ERSPAN travels inside GRE."
+     }
+    ]
    },
    {
     "rule_id": "IOS-HUNT-004",
@@ -1250,7 +1308,16 @@ window.VLAN1_DATA = {
     "check_type": "line",
     "pattern": "^interface Tunnel",
     "remediation": "Confirm both endpoints are yours and the tunnel is on the diagram.",
-    "fix_tier": "investigate"
+    "fix_tier": "investigate",
+    "hunt": [
+     {
+      "skip_child": "^tunnel mode (?!gre)",
+      "url": "https://tonk.6b74.dev/net/c2.html#T1572",
+      "row": "GRE Tunnel via Device Config",
+      "peer": "^tunnel destination (\\S+)",
+      "look": "GRE (IP protocol 47) between this device and {peer}. Compare the start time with the last config change."
+     }
+    ]
    },
    {
     "rule_id": "IOS-HUNT-005",
@@ -1278,7 +1345,13 @@ window.VLAN1_DATA = {
     "check_type": "line",
     "pattern": "^ip ssh port \\d+",
     "remediation": "CISA reports Salt Typhoon opening SSH on 22x22 and xxx22 style ports. Confirm who configured this.",
-    "fix_tier": "investigate"
+    "fix_tier": "investigate",
+    "hunt": [
+     {
+      "match": "^ip ssh port (\\d+)",
+      "look": "SSH into this device on TCP {1}. NET has no row for this: its T1571 rows only search outbound traffic, so a clean result there proves nothing."
+     }
+    ]
    },
    {
     "rule_id": "IOS-HUNT-007",
@@ -1292,7 +1365,13 @@ window.VLAN1_DATA = {
     "check_type": "line",
     "pattern": "^ip http (port (?!80$)|secure-port (?!443$))\\d+",
     "remediation": "Confirm who configured this. CISA reports HTTP moved to 18xxx ports.",
-    "fix_tier": "investigate"
+    "fix_tier": "investigate",
+    "hunt": [
+     {
+      "match": "^ip http (?:secure-)?port (\\d+)",
+      "look": "Web sessions into this device on TCP {1}. NET has no row for this: its T1571 rows only search outbound traffic, so a clean result there proves nothing."
+     }
+    ]
    },
    {
     "rule_id": "IOS-HUNT-008",

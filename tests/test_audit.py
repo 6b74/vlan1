@@ -56,7 +56,7 @@ FIRES = {
     "LOG-001": "", "LOG-002": "no logging on\n", "LOG-003": "", "LOG-004": "", "LOG-005": "",
     "HUNT-001": "username cisco_tac_admin privilege 15 secret 9 $9$x\n",
     "HUNT-002": "username bob privilege 15 secret 9 $9$x\n",
-    "HUNT-003": "monitor session 1 type erspan-source\n", "HUNT-004": "interface Tunnel0\n ip address 10.1.1.1 255.255.255.0\n",
+    "HUNT-003": "monitor session 1 type erspan-source\n destination\n  erspan-id 10\n  ip address 198.51.100.9\n", "HUNT-004": "interface Tunnel0\n ip address 10.1.1.1 255.255.255.0\n",
     "HUNT-005": "iox\napp-hosting appid guestshell\n", "HUNT-006": "ip ssh port 2222 rotary 1\n",
     "HUNT-007": "ip http secure-port 18443\n", "HUNT-008": "event manager applet X\n",
     "HUNT-009": "boot system tftp://10.0.0.1/x.bin\n",
@@ -258,6 +258,34 @@ class Fixes(unittest.TestCase):
             rep = audit.build_report([cfg(body)], DOC, show_secrets=show)
             self.assertEqual(next(f["decoded"] for f in rep["findings"] if f["rule_id"] == "IOS-CRED-001"), want)
             self.assertEqual("cisco" in audit.render_text(rep), show)
+
+
+class Hunt(unittest.TestCase):
+    def hunt(self, body, rid):
+        return next(f for f in audit.evaluate(cfg(body), DOC) if f.rule_id == "IOS-" + rid)
+
+    def test_tunnel_names_its_peer_and_the_device(self):
+        body = "interface Gi0/0\n ip address 10.9.0.1 255.255.255.0\ninterface Gi0/1\n ip address 10.9.1.1 255.255.255.0\n shutdown\ninterface Tunnel7\n"
+        f = self.hunt(body + " tunnel destination 203.0.113.7\n", "HUNT-004")
+        self.assertIn("203.0.113.7", f.hunt_for)
+        self.assertEqual(f.hunt_addresses, ["10.9.0.1"])
+        self.assertTrue(f.hunt_url.endswith("c2.html#T1572"))
+        self.assertIn("does not name", self.hunt(body + " ip mtu 1400\n", "HUNT-004").hunt_for)
+        self.assertIsNone(self.hunt(body + " tunnel mode ipsec ipv4\n", "HUNT-004").hunt_for, "IPsec is not GRE")
+
+    def test_erspan_peer_is_nested_and_local_span_has_no_wire_lead(self):
+        self.assertIn("198.51.100.9", self.hunt(FIRES["HUNT-003"], "HUNT-003").hunt_for)
+        self.assertIsNone(self.hunt("monitor session 1 source interface Gi1/0/1\n", "HUNT-003").hunt_for)
+
+    def test_odd_ssh_port_never_claims_a_net_row(self):
+        f = self.hunt("ip ssh port 22122 rotary 1\n", "HUNT-006")
+        self.assertIn("22122", f.hunt_for)
+        self.assertIsNone(f.hunt_url)
+
+    def test_hunt_text_never_carries_the_secret(self):
+        for f in audit.evaluate(cfg("snmp-server community public RW\nusername bob password cisco\n"), DOC):
+            for word in ("public", "cisco"):
+                self.assertNotIn(word, (f.hunt_for or "").lower())
 
 
 class Baseline(unittest.TestCase):
