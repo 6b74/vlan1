@@ -186,6 +186,12 @@ let pickBaseline = false;
 function pick(asBaseline) { pickBaseline = asBaseline; $("file").value = ""; $("file").click(); }
 
 // ---- views -----------------------------------------------------------------
+async function loadSample(current, baseline) {
+  const as = l => l.map(s => ({ name: s.name, bytes: toBytes(s.text) }));
+  const b = await ingest(as(baseline), true), c = await ingest(as(current), false);
+  go("show findings");
+  return [...b.rows.filter(r => r.cls === ""), ...c.rows];
+}
 const NEED = [line("% No config loaded. Use ", link("load", "load"), ", paste one in, or try ", link("load sample", "load sample"), ".")];
 const need = fn => (...a) => S.report ? fn(...a) : NEED;
 
@@ -453,12 +459,8 @@ const say = (...t) => () => t.map(x => line(x));
 const CMDS = [
   ["load", "Pick config files from this computer", () => { pick(false); return []; }],
   ["load baseline", "Pick known-good configs to compare against", () => { pick(true); return []; }],
-  ["load sample", "Load example devices and a baseline", async () => {
-    const as = l => l.map(s => ({ name: s.name, bytes: toBytes(s.text) }));
-    const b = await ingest(as(DATA.baseline), true), c = await ingest(as(DATA.samples), false);
-    go("show findings");
-    return [...b.rows.filter(r => r.cls === ""), ...c.rows];
-  }],
+  ["load sample", "Load example devices and a baseline", () => loadSample(DATA.samples, DATA.baseline)],
+  ["load compromised", "Load a made-up router after an intrusion, with its clean config as the baseline", () => loadSample(DATA.compromised, DATA.known_good)],
   ["show findings", "All findings. Add critical, high, new, open, huntable, a device or a word", showFindings, { args: "[filter]", view: 1 }],
   ["show finding", "One finding with evidence, fix and config context", showFinding, { args: "<number>", side: 1 }],
   ["no finding", "Mark a finding reviewed, with an optional reason", ack, { args: "<number> [reason]" }],

@@ -3,7 +3,7 @@
 (function (root) {
 "use strict";
 
-const VERSION = "0.5.1";
+const VERSION = "0.6.0";
 const SEVERITIES = ["CRITICAL", "HIGH", "MEDIUM", "LOW"];
 class InputError extends Error {}
 const cache = new Map();
@@ -21,6 +21,11 @@ const UNSUPPORTED = [
   ["IOS-XR", /^!! IOS XR|^RP\/\d+\//i],
   ["NX-OS", /^feature (?!set)\S+|^vdc \S+ id \d|^!Command: show running/i],
   ["ASA/FTD", /^:? ?(ASA|NGFW|FTD) Version|^: Saved/i],
+  ["Arista EOS", /^! device: .*EOS-|^transceiver qsfp default-mode /i],
+  ["NX-OS or Arista EOS", /^username .* role network-(admin|operator)\b/i],
+  ["F5 BIG-IP", /^#TMSH-VERSION|^(ltm|sys|net|cm) \S.*\{$/i],
+  ["Huawei or HPE Comware", /^(sysname|snmp-agent|user-interface) /i],
+  ["another platform", /^!RANCID-CONTENT-TYPE: (?!(cisco|ios|ios-xe)\s*$)\S/i],
   ["JunOS", /^(system|interfaces) \{|^set (system|interfaces) /i],
 ];
 const IOS_HINT = /^(hostname|interface|line (con|vty|aux)|ip (route|http|ssh|access-list)|router|snmp-server|enable (secret|password)|username|service|aaa|vlan|spanning-tree|logging|access-list) ?/i;
@@ -121,6 +126,9 @@ const SECRET_PATTERNS = [
   ["key", `^(?:tacacs-server|radius-server)\\s(?:.*\\s)?key\\s+${TV}$`],
   ["key", `^server-private\\s.*\\skey\\s+${TV}$`],
   ["key", `^(?:server-)?key\\s+(?!chain\\b|config-key\\b|\\d+$)${TV}$`],
+  // OSPFv3 IPsec keys. With encryption the line holds two, so everything from the first is one value.
+  ["key", `^(?:ipv6 ospf|ospfv3|area)\\s.*\\bipsec spi \\d+ (?:esp null )?(?:md5|sha1)\\s+${TV}$`],
+  ["key", `^(?:ipv6 ospf|ospfv3|area)\\s.*\\bipsec spi \\d+ esp (?!null\\b)\\S+(?: (?:128|192|256))?\\s+${TV}$`],
   ["key", `^client \\S+ (?:vrf \\S+ )?server-key\\s+${TV}$`],
   ["key", `^ip nhrp authentication\\s+${TV}$`],
   ["key", `^(?:standby|vrrp|glbp)\\s(?:.*\\s)?authentication\\s+(?!md5\\b|text\\b)${TV}$`],

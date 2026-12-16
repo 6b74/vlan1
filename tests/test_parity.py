@@ -78,6 +78,7 @@ class Parity(unittest.TestCase):
         cases += [([("h.cfg", (ROOT / "tests" / "hardened.cfg").read_bytes())], None, False)]
         cases += [([("t.cfg", (HEAD + b + TAIL).encode())], None, False) for b in FIRES.values()]
         cases += [(rd(s.glob("*.cfg")), None, False)]
+        cases += [(rd((s / "compromised").glob("*.cfg")), rd((s / "known-good").glob("*.cfg")), False)]
         ok = HEAD + "ip http server\n" + TAIL
         odd = [b"", b"junk\n", b"a\x00b", ok.encode("utf-16"), ok.encode() + b"\xe9", ok.replace("\n", "\r\n").encode(),
                b"hostname x\nfeature telnet\nvlan 1\n", (HEAD + "banner motd ^C\nnever closed\n").encode()]
