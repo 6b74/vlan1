@@ -128,9 +128,9 @@ window.VLAN1_DATA = {
      },
      {
       "match": "^(username|enable) ",
-      "url": "https://tonk.6b74.dev/net/initial_access.html#T1078.001",
-      "row": "Default Accounts",
-      "look": "Logins to this device around and before the capture. The NET row only covers web logins from outside, so check AAA logs for SSH and Telnet."
+      "url": "https://tonk.6b74.dev/net/lateral.html#T1021.004_6",
+      "row": "Admin Sessions into Network Devices (Any Port)",
+      "look": "Logins to this device from anything but your admin hosts. The traffic shows the session, not which account was used, so match the times to AAA or syslog."
      }
     ]
    },
@@ -404,6 +404,13 @@ window.VLAN1_DATA = {
        "no ip http server"
       ]
      }
+    ],
+    "hunt": [
+     {
+      "url": "https://tonk.6b74.dev/net/lateral.html#T1021.004_6",
+      "row": "Admin Sessions into Network Devices (Any Port)",
+      "look": "Web sessions into this device from anything but your admin hosts. HTTP is cleartext, so a capture can show the login itself."
+     }
     ]
    },
    {
@@ -434,6 +441,13 @@ window.VLAN1_DATA = {
        "no ip http secure-server"
       ]
      }
+    ],
+    "hunt": [
+     {
+      "url": "https://tonk.6b74.dev/net/lateral.html#T1021.004_6",
+      "row": "Admin Sessions into Network Devices (Any Port)",
+      "look": "Web sessions into this device from anything but your admin hosts, above all from the internet."
+     }
     ]
    },
    {
@@ -459,6 +473,13 @@ window.VLAN1_DATA = {
        " transport input ssh"
       ]
      }
+    ],
+    "hunt": [
+     {
+      "url": "https://tonk.6b74.dev/net/lateral.html#T1021.004_6",
+      "row": "Admin Sessions into Network Devices (Any Port)",
+      "look": "Telnet logins to this device from anything but your admin hosts. Telnet is cleartext, so a capture shows the password and every command."
+     }
     ]
    },
    {
@@ -483,6 +504,13 @@ window.VLAN1_DATA = {
        "{block}",
        " transport input ssh"
       ]
+     }
+    ],
+    "hunt": [
+     {
+      "url": "https://tonk.6b74.dev/net/lateral.html#T1021.004_6",
+      "row": "Admin Sessions into Network Devices (Any Port)",
+      "look": "Telnet (TCP 23) answered by this device. That settles whether its default transport allows it."
      }
     ]
    },
@@ -520,9 +548,9 @@ window.VLAN1_DATA = {
     ],
     "hunt": [
      {
-      "url": "https://tonk.6b74.dev/net/lateral.html#T1021.004",
-      "row": "Device SSH from Loopback (ACL Bypass)",
-      "look": "SSH to this device from other network devices, above all from a loopback address. The NET row only covers device to device on port 22, not SSH from ordinary hosts."
+      "url": "https://tonk.6b74.dev/net/lateral.html#T1021.004_6",
+      "row": "Admin Sessions into Network Devices (Any Port)",
+      "look": "SSH or Telnet to this device from anything but your admin hosts. With no access-class, any address that can reach it can try."
      }
     ]
    },
@@ -556,6 +584,13 @@ window.VLAN1_DATA = {
        " login local"
       ]
      }
+    ],
+    "hunt": [
+     {
+      "url": "https://tonk.6b74.dev/net/lateral.html#T1021.004_6",
+      "row": "Admin Sessions into Network Devices (Any Port)",
+      "look": "SSH or Telnet to this device from anything but your admin hosts. No password was needed, so treat each session as access."
+     }
     ]
    },
    {
@@ -580,6 +615,13 @@ window.VLAN1_DATA = {
        "{block}",
        " no privilege level 15"
       ]
+     }
+    ],
+    "hunt": [
+     {
+      "url": "https://tonk.6b74.dev/net/lateral.html#T1021.004_6",
+      "row": "Admin Sessions into Network Devices (Any Port)",
+      "look": "SSH or Telnet to this device from anything but your admin hosts. Each session started with full control."
      }
     ]
    },
@@ -1227,6 +1269,13 @@ window.VLAN1_DATA = {
        "{1}"
       ]
      }
+    ],
+    "hunt": [
+     {
+      "url": "https://tonk.6b74.dev/net/lateral.html#T1059.008",
+      "row": "Config Change in Cisco Syslog",
+      "look": "The last messages this device sent, and who was configuring it. The second Zeek and tshark blocks on that row show devices that stopped logging."
+     }
     ]
    },
    {
@@ -1304,7 +1353,15 @@ window.VLAN1_DATA = {
     "check_type": "line",
     "pattern": "^username (cisco_tac_admin|cisco_support|cisco_sys_manager)\\b",
     "remediation": "Reported by Cisco and Talos as attacker-created. Preserve the config and logs before touching the device.",
-    "fix_tier": "investigate"
+    "fix_tier": "investigate",
+    "hunt": [
+     {
+      "match": "^username (\\S+)",
+      "url": "https://tonk.6b74.dev/net/lateral.html#T1059.008",
+      "row": "Config Change in Cisco Syslog",
+      "look": "Messages naming {1}: when the account was created, from where, and what it did next."
+     }
+    ]
    },
    {
     "rule_id": "IOS-HUNT-002",
@@ -1319,7 +1376,15 @@ window.VLAN1_DATA = {
     "check_type": "line",
     "pattern": "^username \\S+ (.* )?privilege 15\\b",
     "remediation": "Match every one to a named owner.",
-    "fix_tier": "investigate"
+    "fix_tier": "investigate",
+    "hunt": [
+     {
+      "match": "^username (\\S+)",
+      "url": "https://tonk.6b74.dev/net/lateral.html#T1059.008",
+      "row": "Config Change in Cisco Syslog",
+      "look": "Messages naming {1}: who created the account, from where, and what it has changed."
+     }
+    ]
    },
    {
     "rule_id": "IOS-HUNT-003",
@@ -1380,7 +1445,14 @@ window.VLAN1_DATA = {
     "check_type": "line",
     "pattern": "^(iox|app-hosting appid )",
     "remediation": "A Linux container on the device, outside normal host monitoring. Check 'show app-hosting list' and disable if unused.",
-    "fix_tier": "investigate"
+    "fix_tier": "investigate",
+    "hunt": [
+     {
+      "url": "https://tonk.6b74.dev/net/lateral.html#T1059.008",
+      "row": "Config Change in Cisco Syslog",
+      "look": "Who enabled Guest Shell or app hosting, and when. Commands run inside the container do not reach this log."
+     }
+    ]
    },
    {
     "rule_id": "IOS-HUNT-006",
@@ -1398,7 +1470,9 @@ window.VLAN1_DATA = {
     "hunt": [
      {
       "match": "^ip ssh port (\\d+)",
-      "look": "SSH into this device on TCP {1}. NET has no row for this: its T1571 rows only search outbound traffic, so a clean result there proves nothing."
+      "url": "https://tonk.6b74.dev/net/lateral.html#T1021.004_6",
+      "row": "Admin Sessions into Network Devices (Any Port)",
+      "look": "SSH into this device on TCP {1}."
      }
     ]
    },
@@ -1418,7 +1492,9 @@ window.VLAN1_DATA = {
     "hunt": [
      {
       "match": "^ip http (?:secure-)?port (\\d+)",
-      "look": "Web sessions into this device on TCP {1}. NET has no row for this: its T1571 rows only search outbound traffic, so a clean result there proves nothing."
+      "url": "https://tonk.6b74.dev/net/lateral.html#T1021.004_6",
+      "row": "Admin Sessions into Network Devices (Any Port)",
+      "look": "Web sessions into this device on TCP {1}."
      }
     ]
    },
@@ -1435,7 +1511,14 @@ window.VLAN1_DATA = {
     "check_type": "line",
     "pattern": "^(event manager (applet|policy)|kron (occurrence|policy-list)|scripting tcl init) ",
     "remediation": "Read what it runs. Attackers use these to persist and to hide commands.",
-    "fix_tier": "investigate"
+    "fix_tier": "investigate",
+    "hunt": [
+     {
+      "url": "https://tonk.6b74.dev/net/lateral.html#T1059.008",
+      "row": "Config Change in Cisco Syslog",
+      "look": "Who added this script, and when. The script itself can also change the config or hide messages."
+     }
+    ]
    },
    {
     "rule_id": "IOS-HUNT-009",
@@ -1464,7 +1547,14 @@ window.VLAN1_DATA = {
     "any_depth": true,
     "pattern": "^((access-list \\d+|\\d+) )?permit (ip )?any( any)?( log)?$",
     "remediation": "Often the normal last line of a filter. Worth a look if it sits above a deny or is new since baseline.",
-    "fix_tier": "investigate"
+    "fix_tier": "investigate",
+    "hunt": [
+     {
+      "url": "https://tonk.6b74.dev/net/lateral.html#T1059.008",
+      "row": "Config Change in Cisco Syslog",
+      "look": "Who changed this access list, and when. Most useful if it is new since your baseline."
+     }
+    ]
    },
    {
     "rule_id": "IOS-HUNT-011",
@@ -1478,7 +1568,14 @@ window.VLAN1_DATA = {
     "check_type": "line",
     "pattern": "^(access-list|ip access-list standard) (10|20|50)\\b",
     "remediation": "CISA reports Salt Typhoon adding its IPs to these numbers. Also very common in normal use, so check the addresses.",
-    "fix_tier": "investigate"
+    "fix_tier": "investigate",
+    "hunt": [
+     {
+      "url": "https://tonk.6b74.dev/net/lateral.html#T1059.008",
+      "row": "Config Change in Cisco Syslog",
+      "look": "Who changed this access list, and when. Compare the addresses in it with the source of the change."
+     }
+    ]
    },
    {
     "rule_id": "IOS-HUNT-012",

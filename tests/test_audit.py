@@ -277,10 +277,18 @@ class Hunt(unittest.TestCase):
         self.assertIn("198.51.100.9", self.hunt(FIRES["HUNT-003"], "HUNT-003").hunt_for)
         self.assertIsNone(self.hunt("monitor session 1 source interface Gi1/0/1\n", "HUNT-003").hunt_for)
 
-    def test_odd_ssh_port_never_claims_a_net_row(self):
-        f = self.hunt("ip ssh port 22122 rotary 1\n", "HUNT-006")
-        self.assertIn("22122", f.hunt_for)
-        self.assertIsNone(f.hunt_url)
+    def test_odd_ports_link_the_inbound_row(self):
+        # T1571 in NET only searches outbound traffic, so a link there would give a false all-clear.
+        for body, rid, port in (("ip ssh port 22122 rotary 1\n", "HUNT-006", "22122"), ("ip http secure-port 18443\n", "HUNT-007", "18443")):
+            f = self.hunt(body, rid)
+            self.assertIn(port, f.hunt_for)
+            self.assertTrue(f.hunt_url.endswith("lateral.html#T1021.004_6"))
+
+    def test_rogue_account_is_named_but_not_its_secret(self):
+        f = self.hunt("username cisco_support privilege 15 secret 9 $9$hashhash\n", "HUNT-001")
+        self.assertIn("naming cisco_support:", f.hunt_for)
+        self.assertNotIn("$9$", f.hunt_for)
+        self.assertTrue(f.hunt_url.endswith("lateral.html#T1059.008"))
 
     def test_cross_device_findings_name_every_device_involved(self):
         def r(n, secret, extra=""):
