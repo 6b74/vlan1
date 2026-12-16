@@ -83,6 +83,8 @@ Findings with nothing to see on the wire have no section. If the traffic matters
 - NX-OS, IOS-XR, ASA and JunOS are detected and refused, not half-audited.
 - Masking covers known secret syntax plus a general fallback. Secrets typed into descriptions are not caught, so handle reports as sensitive.
 
+- Interface templates (`source template`) are not expanded. The report warns when a config uses them.
+
 ## Adding a rule
 
 Rules live in `rules/ios_xe.json`. Patterns are case-insensitive and match text with the indentation already removed.
@@ -92,9 +94,10 @@ Rules live in `rules/ios_xe.json`. Patterns are case-insensitive and match text 
 | `line` | A line matches `pattern`. Add `parent` for lines inside a block, or `any_depth`. |
 | `missing` | No top-level line matches `pattern`. |
 | `child_missing` | A block matching `parent` has no line matching `pattern`. Shut interfaces are skipped. |
+| `acl_undefined` | A line matching one of `refs` names an access list with no entries in the config. |
 | `secret_type` | A secret of the listed kind is stored as one of the listed types. |
 
-`fix` gives the commands, filled in from the finding with `{block}` (the parent line), `{0}` (the evidence) or `{1}` (a group in `match`). `hunt` gives the TONK link: `look` (what to search for), `url` and `row` together if NET covers it, plus `peer` to pull an address from the block and `match_detail` to pick by the finding's detail. Check links with `python3 tools/check-hunt-links.py ../hunt-reference`. `fix_tier` is required on every rule. A `verify` fix also needs a `precheck` (a `show` command) and a `risk_note`, set on the rule or on one fix. `when` limits where a rule applies and `unless` suppresses it. Both take `global`, `child` and `any` pattern lists. Add a triggering config to `FIRES` in the tests; the suite fails if a rule has none.
+`fix` gives the commands, filled in from the finding with `{block}` (the parent line), `{0}` (the evidence) or `{1}` (a group in `match`). `hunt` gives the TONK link: `look` (what to search for), `url` and `row` together if NET covers it, plus `peer` to pull an address from the block and `match_detail`, `match_parent`, `match_child` and `skip_child` to pick by the finding or its block. `hunt_caveats` adds a warning when a device cannot show up in a row, such as a syslog row for a device that sends none. Check links with `python3 tools/check-hunt-links.py ../hunt-reference`. `fix_tier` is required on every rule. A `verify` fix also needs a `precheck` (a `show` command) and a `risk_note`, set on the rule or on one fix. `when` limits where a rule applies and `unless` suppresses it. Both take `global`, `child` and `any` pattern lists. Add a triggering config to `FIRES` in the tests; the suite fails if a rule has none.
 
 ```
 python3 tools/build-data.py               # after any change to rules/ or samples/

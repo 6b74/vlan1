@@ -3,7 +3,7 @@
 (function (root) {
 "use strict";
 
-const VERSION = "0.3.1";
+const VERSION = "0.4.0";
 const SEVERITIES = ["CRITICAL", "HIGH", "MEDIUM", "LOW"];
 class InputError extends Error {}
 const cache = new Map();
@@ -91,6 +91,7 @@ function parse(file, bytes, sha256) {
   if (lines.some(l => l.text.startsWith("interface ")) && !lines.some(l => l.parent))
     throw new InputError("indentation is gone, so interface and line blocks cannot be read; re-export it");
   if (!ended) warnings.push("no 'end' line, capture may be truncated; treat 'missing' findings with care");
+  if (lines.some(l => l.text.startsWith("source template "))) warnings.push("interface templates are in use and are not expanded; check ports that use one by hand");
   const h = lines.find(l => /^hostname \S/.test(l.text));
   const stem = file.split("/").pop().replace(/(.)\.[^.]*$/, "$1");
   return { file, sha256: sha256 || null, hostname: h ? h.text.split(/\s+/)[1] : stem, lines, src, warnings,
@@ -108,6 +109,9 @@ const SECRET_PATTERNS = [
   ["key", `^(?:tacacs-server|radius-server)\\s(?:.*\\s)?key\\s+${TV}$`],
   ["key", `^server-private\\s.*\\skey\\s+${TV}$`],
   ["key", `^(?:server-)?key\\s+(?!chain\\b|config-key\\b|\\d+$)${TV}$`],
+  ["key", `^client \\S+ (?:vrf \\S+ )?server-key\\s+${TV}$`],
+  ["key", `^ip nhrp authentication\\s+${TV}$`],
+  ["key", `^(?:standby|vrrp|glbp)\\s(?:.*\\s)?authentication\\s+(?!md5\\b|text\\b)${TV}$`],
   ["key", `^(?:key-string|pac key|ppp (?:chap|pap sent-username \\S+) password)\\s+${TV}$`],
   ["key", `^ip ospf (?:message-digest-key \\d+ md5|authentication-key)\\s+${TV}$`],
   ["key", `^area \\S+ virtual-link .*(?:message-digest-key \\d+ md5|authentication-key)\\s+${TV}$`],
@@ -120,7 +124,7 @@ const SECRET_PATTERNS = [
   ["key", `^ip (?:ftp|http client) password\\s+${TV}$`],
   ["key", `^wpa-psk (?:ascii|hex)\\s+${TV}$`],
 ].map(([k, p]) => [k, new RegExp(p, "id")]);
-const FALLBACK = /^((?!(?:no|service|aaa|key chain|crypto key)\b).*?\b(?:password|passphrase|secret|key-string|pre-shared-key|psk|auth (?:md5|sha\S*)|priv (?:des|3des|aes)(?: \d+)?)\s+(?:\d\s+)?)\S.*$/i;
+const FALLBACK = /^((?!(?:no|service|aaa|key chain|crypto key)\b|key \d+$).*?\b(?:password|(?:server-)?key|passphrase|secret|key-string|pre-shared-key|psk|auth (?:md5|sha\S*)|priv (?:des|3des|aes)(?: \d+)?)\s+(?:\d\s+)?)\S.*$/i;
 const URL_CREDS = /(\w+:\/\/[^\s:\/@]+:)[^\s@]+@/g;
 const XLAT = "dsfd;kfoA,.iyewrkldJKDHSUBsgvca69834ncxv9873254k;fg87";
 
@@ -140,7 +144,8 @@ function secrets(cfg) {
   const out = [];
   for (const line of cfg.lines) {
     const hit = matchSecret(line.text);
-    if (hit) out.push({ kind: hit[0], type: hit[1].groups.t || "0", value: hit[1].groups.v, line, user: hit[1].groups.u || "" });
+    // A bare 'password' is a login only on a line; under a trustpoint or dot1x profile it is a key.
+    if (hit) out.push({ kind: line.text.startsWith("password ") && !(line.parent && line.parent.text.startsWith("line ")) ? "key" : hit[0], type: hit[1].groups.t || "0", value: hit[1].groups.v, line, user: hit[1].groups.u || "" });
   }
   return out;
 }
@@ -174,6 +179,15 @@ function finding(rule, device, file, ln, detail, evidence) {
     remediation: rule.remediation, decoded: null, new: null,
     hunt_url: null, hunt_row: null, hunt_for: null, hunt_addresses: [] };
 }
+function definedAcls(cfg) {   // lists with at least one permit or deny: a header alone filters nothing
+  const out = new Set();
+  for (const ln of cfg.top) {
+    let m = /^access-list (\S+) (?:(?:dynamic \S+ )?(?:permit|deny))\b/.exec(ln.text);
+    if (!m && ln.has("^(\\d+ |sequence \\d+ )?(permit|deny)\\b")) m = /^(?:ip|ipv6) access-list (?:(?:standard|extended) )?(\S+)$/.exec(ln.text);
+    if (m) out.add(m[1]);
+  }
+  return out;
+}
 const descendants = ln => ln.children.flatMap(c => [c, ...descendants(c)]);
 function deviceAddresses(cfg) {
   const out = new Set();
@@ -184,21 +198,25 @@ function deviceAddresses(cfg) {
   return [...out];
 }
 // Where to look on the wire. A config shows what was possible, traffic shows whether anyone did it.
-function addHunt(f, rule, cfgs, ln) {
+function addHunt(f, rule, cfgs, ln, doc) {
   for (const h of rule.hunt || []) {
     const m = rx(h.match || "^").exec(f.evidence);
     if (!m || !new RegExp(h.match_detail || "").test(f.detail || "") || (ln && h.skip_child && ln.has(h.skip_child))) continue;
+    if (h.match_parent && !rx(h.match_parent).test(f.parent || "")) continue;
+    if (h.match_child && !(ln && ln.has(h.match_child))) continue;
     let peer = null;
     if (ln && h.peer) for (const c of descendants(ln)) { const p = rx(h.peer).exec(c.text); if (p) { peer = p[1]; break; } }
     f.hunt_url = h.url || null; f.hunt_row = h.row || null;
     f.hunt_for = h.look.replace(/\{(\w+)\}/g, (_, k) => k === "peer" ? peer || "a peer this config does not name" : m[+k] || "");
+    for (const c of (doc.hunt_caveats || {})[h.url] || [])   // when the row cannot see this device, say so
+      if (cfgs.length === 1 && clauseTrue(c.when || {}, cfgs[0], null) && !(c.unless && clauseTrue(c.unless, cfgs[0], null))) { f.hunt_for += " " + c.text; break; }
     f.hunt_addresses = [...new Set(cfgs.flatMap(deviceAddresses))];
     return;
   }
 }
 function evaluate(cfg, doc) {
   const out = [], found = secrets(cfg), known = new Set(doc.known_values.map(v => v.toLowerCase()));
-  const add = (rule, ln, detail) => { const f = finding(rule, cfg.hostname, cfg.file, ln, detail); addHunt(f, rule, [cfg], ln); out.push(f); };
+  const add = (rule, ln, detail) => { const f = finding(rule, cfg.hostname, cfg.file, ln, detail); addHunt(f, rule, [cfg], ln, doc); out.push(f); };
   for (const rule of doc.rules) {
     const check = rule.check_type;
     if (check === "line") {
@@ -212,6 +230,13 @@ function evaluate(cfg, doc) {
     } else if (check === "child_missing") {
       for (const ln of cfg.top)
         if (rx(rule.parent).test(ln.text) && applies(rule, cfg, ln) && !ln.has(rule.pattern)) add(rule, ln);
+    } else if (check === "acl_undefined") {
+      const have = definedAcls(cfg);
+      for (const ln of cfg.lines) {
+        let m = null;
+        for (const p of rule.refs) if ((m = rx(p).exec(ln.text))) break;
+        if (m && !have.has(m[1]) && applies(rule, cfg, ln.parent || ln)) add(rule, ln, `no access list ${m[1]} with any entries`);
+      }
     } else if (check === "secret_type") {
       for (const s of found)
         if (rule.secret_kinds.includes(s.kind) && rule.secret_types.includes(s.type))
@@ -474,7 +499,7 @@ function buildReport(cfgs, doc, base, errors, rulesFile, showSecrets) {
   if (cfgs.length > 1) for (const rule of doc.rules)
     if (FLEET_CHECKS[rule.check_type]) for (const f of FLEET_CHECKS[rule.check_type](cfgs, rule)) {
       const named = new Set([...`${f.evidence} ${f.detail || ""}`.matchAll(/(\S+?):\d+\b/g)].map(m => m[1]));   // HOST:line
-      addHunt(f, rule, cfgs.filter(c => named.has(c.hostname)), null);
+      addHunt(f, rule, cfgs.filter(c => named.has(c.hostname)), null, doc);
       findings.push(f);
     }
   findings.sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity)

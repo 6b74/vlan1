@@ -26,7 +26,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
-VERSION = "0.3.1"
+VERSION = "0.4.0"
 SEVERITIES = ["CRITICAL", "HIGH", "MEDIUM", "LOW"]
 CONFIG_SUFFIXES = {".cfg", ".txt", ".conf", ".config", ".log"}
 
@@ -163,6 +163,8 @@ def parse(name: str, raw: bytes) -> Config:
     if not ended:
         warnings.append("no 'end' line, capture may be truncated; treat 'missing' findings with care")
 
+    if any(ln.text.startswith("source template ") for ln in lines):
+        warnings.append("interface templates are in use and are not expanded; check ports that use one by hand")
     host = next((ln.text.split()[1] for ln in lines if re.match(r"hostname \S", ln.text)), None)
     return Config(name, hashlib.sha256(raw).hexdigest(), host or Path(name).stem, lines, warnings,
                   meta.get("change"), meta.get("nvram"))
@@ -192,6 +194,9 @@ SECRET_PATTERNS = [(k, rx(p)) for k, p in [
     ("key", rf"^(?:tacacs-server|radius-server)\s(?:.*\s)?key\s+{_TV}$"),
     ("key", rf"^server-private\s.*\skey\s+{_TV}$"),
     ("key", rf"^(?:server-)?key\s+(?!chain\b|config-key\b|\d+$){_TV}$"),
+    ("key", rf"^client \S+ (?:vrf \S+ )?server-key\s+{_TV}$"),
+    ("key", rf"^ip nhrp authentication\s+{_TV}$"),
+    ("key", rf"^(?:standby|vrrp|glbp)\s(?:.*\s)?authentication\s+(?!md5\b|text\b){_TV}$"),
     ("key", rf"^(?:key-string|pac key|ppp (?:chap|pap sent-username \S+) password)\s+{_TV}$"),
     ("key", rf"^ip ospf (?:message-digest-key \d+ md5|authentication-key)\s+{_TV}$"),
     ("key", rf"^area \S+ virtual-link .*(?:message-digest-key \d+ md5|authentication-key)\s+{_TV}$"),
@@ -205,7 +210,7 @@ SECRET_PATTERNS = [(k, rx(p)) for k, p in [
     ("key", rf"^wpa-psk (?:ascii|hex)\s+{_TV}$"),
 ]]
 # Anything the extractor does not know but that still smells like a secret gets masked too.
-FALLBACK = rx(r"^(?P<pre>(?!(?:no|service|aaa|key chain|crypto key)\b).*?\b(?:password|passphrase|secret|"
+FALLBACK = rx(r"^(?P<pre>(?!(?:no|service|aaa|key chain|crypto key)\b|key \d+$).*?\b(?:password|(?:server-)?key|passphrase|secret|"
               r"key-string|pre-shared-key|psk|auth (?:md5|sha\S*)|priv (?:des|3des|aes)(?: \d+)?)\s+(?:\d\s+)?)\S.*$")
 URL_CREDS = re.compile(r"(\w+://[^\s:/@]+:)[^\s@]+@")
 
@@ -234,7 +239,9 @@ def secrets(cfg: Config) -> Iterator[Secret]:
         hit = match_secret(ln.text)
         if hit:
             g = hit[1].groupdict()
-            yield Secret(hit[0], g.get("t") or "0", g["v"], ln, g.get("u"))
+            # A bare 'password' is a login only on a line; under a trustpoint or dot1x profile it is a key.
+            kind = "key" if ln.text.startswith("password ") and not (ln.parent and ln.parent.text.startswith("line ")) else hit[0]
+            yield Secret(kind, g.get("t") or "0", g["v"], ln, g.get("u"))
 
 
 def plaintext(s: Secret) -> Optional[str]:
@@ -299,6 +306,7 @@ CHECKS = {   # check_type: (required keys, optional keys)
     "duplicate_ip": (set(), set()),
     "subnet_overlap": (set(), set()),
     "trunk_mismatch": (set(), set()),
+    "acl_undefined": ({"refs"}, set()),
 }
 
 
@@ -327,7 +335,7 @@ def load_rules(path: Path) -> dict[str, Any]:
         if r.get("kind") not in ("misconfig", "lead"):
             errors.append(f"{rid}: kind must be misconfig or lead")
         errors += [f"{rid}: bad ATT&CK ID {t}" for t in r.get("mitre", []) if not re.fullmatch(r"T\d{4}(\.\d{3})?", t)]
-        pats = [r[k] for k in ("pattern", "parent") if k in r]
+        pats = [r[k] for k in ("pattern", "parent") if k in r] + r.get("refs", [])
         for clause in [r.get("when", {})] + r.get("unless", []):
             if clause.keys() - {"global", "child", "any"}:
                 errors.append(f"{rid}: unknown clause keys {sorted(clause)}")
@@ -347,14 +355,14 @@ def load_rules(path: Path) -> dict[str, Any]:
                 errors.append(f"{rid}: a safe fix cannot carry a precheck, a risk_note or a <PLACEHOLDER>")
             pats += [fix["match"]] if "match" in fix else []
         for h in r.get("hunt", []):
-            if h.keys() - {"match", "match_detail", "url", "row", "look", "peer", "skip_child"} or not h.get("look"):
-                errors.append(f"{rid}: hunt needs look, and only takes match, match_detail, url, row, peer and skip_child besides")
+            if h.keys() - {"match", "match_detail", "match_parent", "match_child", "url", "row", "look", "peer", "skip_child"} or not h.get("look"):
+                errors.append(f"{rid}: hunt needs look, and has a key it does not take")
             if bool(h.get("url")) != bool(h.get("row")) or not re.fullmatch(
                     r"https://tonk\.6b74\.dev/net/\w+\.html#T\d{4}(\.\d{3})?(_\d+)?", h.get("url", "https://tonk.6b74.dev/net/x.html#T0000")):
                 errors.append(f"{rid}: hunt url must be a TONK NET technique link, given together with row")
             if "{0}" in h.get("look", ""):
                 errors.append(f"{rid}: hunt look cannot quote the whole line, which may hold a secret")
-            pats += [h[k] for k in ("match", "match_detail", "peer", "skip_child") if k in h]
+            pats += [h[k] for k in ("match", "match_detail", "match_parent", "match_child", "peer", "skip_child") if k in h]
         for p in pats:
             if p.startswith(r"^\s"):
                 errors.append(f"{rid}: {p!r} expects leading whitespace, but text is matched already stripped")
@@ -381,6 +389,18 @@ def applies(rule: dict[str, Any], cfg: Config, block: Optional[Line]) -> bool:
             and not any(clause_true(c, cfg, block) for c in rule.get("unless", [])))
 
 
+def defined_acls(cfg: Config) -> set[str]:
+    """Access lists with at least one permit or deny. A header alone filters nothing."""
+    out = set()
+    for ln in cfg.top:
+        m = re.match(r"access-list (\S+) (?:(?:dynamic \S+ )?(?:permit|deny))\b", ln.text)
+        if not m and ln.has(r"^(\d+ |sequence \d+ )?(permit|deny)\b"):
+            m = re.match(r"(?:ip|ipv6) access-list (?:(?:standard|extended) )?(\S+)$", ln.text)
+        if m:
+            out.add(m[1])
+    return out
+
+
 def descendants(ln: Line) -> Iterator[Line]:
     for c in ln.children:
         yield c
@@ -393,16 +413,25 @@ def device_addresses(cfg: Config) -> list[str]:
     return list(dict.fromkeys(m[1] for m in found if m))
 
 
-def add_hunt(f: Finding, rule: dict[str, Any], cfgs: list[Config], ln: Optional[Line]) -> None:
+def add_hunt(f: Finding, rule: dict[str, Any], cfgs: list[Config], ln: Optional[Line], doc: dict[str, Any]) -> None:
     """Where to look on the wire. A config shows what was possible, traffic shows whether anyone did it."""
     for h in rule.get("hunt", []):
         m = re.search(h.get("match", "^"), f.evidence, re.I)
         if not m or not re.search(h.get("match_detail", ""), f.detail or "") or (ln and "skip_child" in h and ln.has(h["skip_child"])):
             continue
+        if "match_parent" in h and not re.search(h["match_parent"], f.parent or "", re.I):
+            continue
+        if "match_child" in h and not (ln and ln.has(h["match_child"])):
+            continue
         peer = next((p[1] for c in (descendants(ln) if ln and "peer" in h else ()) if (p := re.search(h["peer"], c.text, re.I))), None)
         vals = {"peer": peer or "a peer this config does not name", **{str(n): m[n] or "" for n in range(1, m.re.groups + 1)}}
         f.hunt_url, f.hunt_row = h.get("url"), h.get("row")
         f.hunt_for = re.sub(r"\{(\w+)\}", lambda k: vals[k[1]], h["look"])
+        for c in doc.get("hunt_caveats", {}).get(h.get("url"), []):   # when the row cannot see this device, say so
+            if len(cfgs) == 1 and clause_true(c.get("when", {}), cfgs[0], None) and not (
+                    "unless" in c and clause_true(c["unless"], cfgs[0], None)):
+                f.hunt_for += " " + c["text"]
+                break
         f.hunt_addresses = list(dict.fromkeys(a for c in cfgs for a in device_addresses(c)))
         return
 
@@ -414,7 +443,7 @@ def evaluate(cfg: Config, doc: dict[str, Any]) -> list[Finding]:
 
     def add(rule: dict[str, Any], ln: Optional[Line], detail: Optional[str] = None) -> None:
         out.append(make_finding(rule, cfg.hostname, cfg.file, ln, detail))
-        add_hunt(out[-1], rule, [cfg], ln)
+        add_hunt(out[-1], rule, [cfg], ln, doc)
 
     for rule in doc["rules"]:
         check = rule["check_type"]
@@ -434,6 +463,12 @@ def evaluate(cfg: Config, doc: dict[str, Any]) -> list[Finding]:
             for ln in cfg.top:
                 if re.search(rule["parent"], ln.text, re.I) and applies(rule, cfg, ln) and not ln.has(rule["pattern"]):
                     add(rule, ln)
+        elif check == "acl_undefined":
+            have = defined_acls(cfg)
+            for ln in cfg.lines:
+                m = next((m for p in rule["refs"] if (m := re.search(p, ln.text, re.I))), None)
+                if m and m[1] not in have and applies(rule, cfg, ln.parent or ln):
+                    add(rule, ln, f"no access list {m[1]} with any entries")
         elif check == "secret_type":
             for s in found:
                 if s.kind in rule["secret_kinds"] and s.type in rule["secret_types"]:
@@ -902,7 +937,7 @@ def build_report(cfgs: list[Config], doc: dict[str, Any], base: Optional[list[Co
         if len(cfgs) > 1 and rule["check_type"] in FLEET_CHECKS:
             for f in FLEET_CHECKS[rule["check_type"]](cfgs, rule):
                 named = set(re.findall(r"(\S+?):\d+\b", f"{f.evidence} {f.detail or ''}"))   # HOST:line
-                add_hunt(f, rule, [c for c in cfgs if c.hostname in named], None)
+                add_hunt(f, rule, [c for c in cfgs if c.hostname in named], None, doc)
                 findings.append(f)
 
     findings.sort(key=lambda f: (SEVERITIES.index(f.severity), f.device, f.rule_id, f.line or 0))
