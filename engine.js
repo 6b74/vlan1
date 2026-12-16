@@ -3,7 +3,7 @@
 (function (root) {
 "use strict";
 
-const VERSION = "0.2.1";
+const VERSION = "0.3.0";
 const SEVERITIES = ["CRITICAL", "HIGH", "MEDIUM", "LOW"];
 class InputError extends Error {}
 const cache = new Map();
@@ -171,11 +171,34 @@ function finding(rule, device, file, ln, detail, evidence) {
   return { rule_id: rule.rule_id, title: rule.title, kind: rule.kind, category: rule.category, severity: rule.severity,
     mitre: rule.mitre, device, file, line: ln ? ln.num : null, parent: ln && ln.parent ? ln.parent.text : null,
     evidence: evidence || (ln ? ln.text : "(not present in config)"), detail: detail || null,
-    remediation: rule.remediation, decoded: null, new: null };
+    remediation: rule.remediation, decoded: null, new: null,
+    hunt_url: null, hunt_row: null, hunt_for: null, hunt_addresses: [] };
+}
+const descendants = ln => ln.children.flatMap(c => [c, ...descendants(c)]);
+function deviceAddresses(cfg) {
+  const out = new Set();
+  for (const ln of cfg.lines) {
+    const m = ln.parent && ln.parent.text.startsWith("interface ") && !ln.parent.has("^shutdown$") && /^ip address (\d+(?:\.\d+){3}) \d/.exec(ln.text);
+    if (m) out.add(m[1]);
+  }
+  return [...out];
+}
+// Where to look on the wire. A config shows what was possible, traffic shows whether anyone did it.
+function addHunt(f, rule, cfgs, ln) {
+  for (const h of rule.hunt || []) {
+    const m = rx(h.match || "^").exec(f.evidence);
+    if (!m || !new RegExp(h.match_detail || "").test(f.detail || "") || (ln && h.skip_child && ln.has(h.skip_child))) continue;
+    let peer = null;
+    if (ln && h.peer) for (const c of descendants(ln)) { const p = rx(h.peer).exec(c.text); if (p) { peer = p[1]; break; } }
+    f.hunt_url = h.url || null; f.hunt_row = h.row || null;
+    f.hunt_for = h.look.replace(/\{(\w+)\}/g, (_, k) => k === "peer" ? peer || "a peer this config does not name" : m[+k] || "");
+    f.hunt_addresses = [...new Set(cfgs.flatMap(deviceAddresses))];
+    return;
+  }
 }
 function evaluate(cfg, doc) {
   const out = [], found = secrets(cfg), known = new Set(doc.known_values.map(v => v.toLowerCase()));
-  const add = (rule, ln, detail) => out.push(finding(rule, cfg.hostname, cfg.file, ln, detail));
+  const add = (rule, ln, detail) => { const f = finding(rule, cfg.hostname, cfg.file, ln, detail); addHunt(f, rule, [cfg], ln); out.push(f); };
   for (const rule of doc.rules) {
     const check = rule.check_type;
     if (check === "line") {
@@ -449,7 +472,11 @@ function buildReport(cfgs, doc, base, errors, rulesFile, showSecrets) {
     if (names.filter(n => n === c.hostname).length > 1) c.warnings.push("hostname appears in more than one file; cross-device results may be wrong");
   }
   if (cfgs.length > 1) for (const rule of doc.rules)
-    if (FLEET_CHECKS[rule.check_type]) findings.push(...FLEET_CHECKS[rule.check_type](cfgs, rule));
+    if (FLEET_CHECKS[rule.check_type]) for (const f of FLEET_CHECKS[rule.check_type](cfgs, rule)) {
+      const named = new Set([...`${f.evidence} ${f.detail || ""}`.matchAll(/(\S+?):\d+\b/g)].map(m => m[1]));   // HOST:line
+      addHunt(f, rule, cfgs.filter(c => named.has(c.hostname)), null);
+      findings.push(f);
+    }
   findings.sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity)
     || cmp(a.device, b.device) || cmp(a.rule_id, b.rule_id) || (a.line || 0) - (b.line || 0));
   if (showSecrets) for (const f of findings) f.decoded = decoded(f.evidence);
@@ -502,6 +529,6 @@ function renderFixes(rep, doc) {
   return out.join("\n");
 }
 
-const api = { VERSION, SEVERITIES, InputError, parse, redact, decoded, buildReport, topology, fixLines, renderFixes };
+const api = { VERSION, SEVERITIES, InputError, parse, redact, decoded, buildReport, topology, deviceAddresses, fixLines, renderFixes };
 if (typeof module !== "undefined" && module.exports) module.exports = api; else root.Vlan1 = api;
 })(this);

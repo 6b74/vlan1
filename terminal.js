@@ -199,13 +199,14 @@ function list(groups, title) {
   return [R("find head dim", "#", "severity", "device", "rule", "finding", ""), ...groups.map(findRow),
     ...(groups.some(g => g.f.kind === "lead") ? [line(dim("lead = normal on some networks, so check it against what you expect"))] : [])];
 }
+const huntable = g => g.hits.some(h => h.hunt_for);
 const showFindings = need(args => {
   const q = args.join(" ").toLowerCase(), n = S.groups.length, some = f => S.groups.filter(f).length;
   if (!q) return [line(dim(`${plural(n, "finding")}. Show only: `), act(`open ${some(g => !acked(g))}`, "show findings open"),
-    ...(some(g => g.isNew) ? [" ", act(`new ${some(g => g.isNew)}`, "show findings new")] : []), " ", act(`leads ${some(g => g.f.kind === "lead")}`, "show findings leads"),
+    ...(some(g => g.isNew) ? [" ", act(`new ${some(g => g.isNew)}`, "show findings new")] : []), " ", act(`leads ${some(g => g.f.kind === "lead")}`, "show findings leads"), " ", act(`huntable ${some(huntable)}`, "show findings huntable"),
     ...(S.cfgs.length > 1 ? S.cfgs.flatMap(c => [" ", act(c.hostname, `show findings ${c.hostname}`)]) : [])), ...list(S.groups, "Findings")];
   const sev = SEV.find(s => q.length > 1 && s.toLowerCase().startsWith(q));
-  const g = S.groups.filter(g => sev ? g.f.severity === sev : q === "new" ? g.isNew : q === "open" ? !acked(g) : q === "reviewed" ? acked(g) : q === "leads" ? g.f.kind === "lead"
+  const g = S.groups.filter(g => sev ? g.f.severity === sev : q === "new" ? g.isNew : q === "open" ? !acked(g) : q === "reviewed" ? acked(g) : q === "leads" ? g.f.kind === "lead" : q === "huntable" ? huntable(g)
     : [g.f.rule_id, g.f.title, g.f.category, g.device].some(v => v.toLowerCase().includes(q)));
   return g.length ? [line(dim(`Showing ${g.length} of ${n}, filter: ${q}. `), act("show all", "show findings")), ...list(g)] : list(g, `Findings matching "${q}"`);
 });
@@ -240,6 +241,17 @@ function findingRows(g, at) {
     rows.push(line(act("copy fix", `copy fix ${g.n}`), dim(live ? "" : "  copies commented out, with the check and risk")));
     rows.push(...fix.text.split("\n").map(t => R("paste", t)));
     if (fixes.size > 1) rows.push(line(dim(`and ${fixes.size - 1} more in `), link("the fix list", `show remediation ${g.device}`)));
+  }
+  const hunts = [...new Map(g.hits.filter(h => h.hunt_for).map(h => [h.hunt_for, h])).values()];
+  if (hunts.length) {
+    rows.push(line(""), line(bright("Hunt it on TONK")));
+    for (const h of hunts) {
+      if (h.hunt_url) rows.push(R("ev", { t: `NET: ${h.hunt_row} \u2197`, href: h.hunt_url }));
+      rows.push(R("ev", h.hunt_for));
+    }
+    const ips = hunts[0].hunt_addresses;
+    rows.push(R("ev", dim(`Device addresses${findDevice(g.device) ? "" : ", all involved"} (for $NETWORK_DEVICES): `), ips.length ? ips.join(", ") + " " : "no addresses in this config", ...(ips.length ? [act("copy addresses", `copy addresses ${findDevice(g.device) ? g.device : g.n}`)] : [])));
+    if (hunts.some(h => h.hunt_url)) rows.push(R("ev", dim("HUNT THIS on that row adds it to your case.")), line(""));
   }
   if (f.mitre.length) rows.push(line(bright("ATT&CK: "), ...f.mitre.flatMap((t, i) => [i ? ", " : "", { t, href: `https://attack.mitre.org/techniques/${t.replace(".", "/")}/` }])));
   if (focus) rows.push(line(""), line(bright(`${focus.c.hostname}, around line ${focus.n} `), act("open full config", `show running-config ${focus.c.hostname} line ${focus.n}`)),
@@ -380,6 +392,13 @@ async function toClipboard(text, name, done) {
   try { await navigator.clipboard.writeText(text); return R("ok", done); }
   catch (e) { save(name, "text/plain", text); return R("ok", `The clipboard is not available here, so this was saved as ${name}`); }
 }
+const copyAddresses = need(async ([name]) => {
+  const c = name ? findDevice(name) : S.cfgs.length === 1 ? S.cfgs[0] : null;
+  const g = !c && /^\d+$/.test(name || "") && pickGroup(name);   // a finding number: every device it involves
+  if (!c && !g) return [err(name ? `% No device named ${name}.` : "% Usage: copy addresses <device or finding number>")];
+  const ips = c ? E.deviceAddresses(c) : [...new Set(g.hits.flatMap(h => h.hunt_addresses))];
+  return ips.length ? [await toClipboard(ips.join(", "), "vlan1-addresses.txt", `${plural(ips.length, "address")} copied. Paste into $NETWORK_DEVICES in TONK's environment panel.`.replace("addresss", "addresses"))] : [line(`${c ? c.hostname : `Finding ${g.n}`} has no device addresses to copy.`)];
+});
 // One finding's commands, every affected block. Only tier 1 is live, same as the full fix list.
 const copyFix = need(async ([n]) => {
   const g = pickGroup(n);
@@ -435,7 +454,7 @@ const CMDS = [
     go("show findings");
     return [...b.rows.filter(r => r.cls === ""), ...c.rows];
   }],
-  ["show findings", "All findings. Add critical, high, new, open, a device or a word", showFindings, { args: "[filter]", view: 1 }],
+  ["show findings", "All findings. Add critical, high, new, open, huntable, a device or a word", showFindings, { args: "[filter]", view: 1 }],
   ["show finding", "One finding with evidence, fix and config context", showFinding, { args: "<number>", side: 1 }],
   ["no finding", "Mark a finding reviewed, with an optional reason", ack, { args: "<number> [reason]" }],
   ["finding", "Reopen a reviewed finding", unack, { args: "<number>" }],
@@ -453,6 +472,7 @@ const CMDS = [
   ["copy findings json", "Download findings and review status as JSON", exporter("json")],
   ["copy remediation", "Download the fixes, or add clipboard to copy them", copyFixes, { args: "[device] [clipboard]" }],
   ["copy fix", "Copy one finding's commands to the clipboard", copyFix, { args: "<number>" }],
+  ["copy addresses", "Copy a device's IPs for $NETWORK_DEVICES in TONK", copyAddresses, { args: "<device>" }],
   ["close", "Close the open finding (or press Esc)", () => { S.side = null; redraw(); return []; }],
   ["enable", "Show secrets in cleartext", () => {
     if (S.enabled) return [];

@@ -26,7 +26,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 SEVERITIES = ["CRITICAL", "HIGH", "MEDIUM", "LOW"]
 CONFIG_SUFFIXES = {".cfg", ".txt", ".conf", ".config", ".log"}
 
@@ -279,11 +279,15 @@ class Finding:
     remediation: str
     decoded: Optional[str] = None   # type 7 plaintext, only when secrets are shown
     new: Optional[bool] = None   # set only when a baseline was supplied
+    hunt_url: Optional[str] = None   # the TONK NET row that shows whether this was used
+    hunt_row: Optional[str] = None
+    hunt_for: Optional[str] = None
+    hunt_addresses: list[str] = field(default_factory=list)   # this device, for $NETWORK_DEVICES
 
 
 COMMON = {"rule_id", "title", "kind", "category", "severity", "mitre", "check_type", "remediation", "when", "unless",
-          "fix", "fix_tier", "precheck", "risk_note"}
-OPTIONAL = {"when", "unless", "fix", "precheck", "risk_note"}
+          "fix", "fix_tier", "precheck", "risk_note", "hunt"}
+OPTIONAL = {"when", "unless", "fix", "precheck", "risk_note", "hunt"}
 CHECKS = {   # check_type: (required keys, optional keys)
     "line": ({"pattern"}, {"parent", "any_depth"}),
     "missing": ({"pattern"}, set()),
@@ -342,6 +346,15 @@ def load_rules(path: Path) -> dict[str, Any]:
             if tier == "safe" and (check or risk or any("<" in ln for ln in fix.get("lines", []))):
                 errors.append(f"{rid}: a safe fix cannot carry a precheck, a risk_note or a <PLACEHOLDER>")
             pats += [fix["match"]] if "match" in fix else []
+        for h in r.get("hunt", []):
+            if h.keys() - {"match", "match_detail", "url", "row", "look", "peer", "skip_child"} or not h.get("look"):
+                errors.append(f"{rid}: hunt needs look, and only takes match, match_detail, url, row, peer and skip_child besides")
+            if bool(h.get("url")) != bool(h.get("row")) or not re.fullmatch(
+                    r"https://tonk\.6b74\.dev/net/\w+\.html#T\d{4}(\.\d{3})?(_\d+)?", h.get("url", "https://tonk.6b74.dev/net/x.html#T0000")):
+                errors.append(f"{rid}: hunt url must be a TONK NET technique link, given together with row")
+            if "{0}" in h.get("look", ""):
+                errors.append(f"{rid}: hunt look cannot quote the whole line, which may hold a secret")
+            pats += [h[k] for k in ("match", "match_detail", "peer", "skip_child") if k in h]
         for p in pats:
             if p.startswith(r"^\s"):
                 errors.append(f"{rid}: {p!r} expects leading whitespace, but text is matched already stripped")
@@ -368,6 +381,32 @@ def applies(rule: dict[str, Any], cfg: Config, block: Optional[Line]) -> bool:
             and not any(clause_true(c, cfg, block) for c in rule.get("unless", [])))
 
 
+def descendants(ln: Line) -> Iterator[Line]:
+    for c in ln.children:
+        yield c
+        yield from descendants(c)
+
+
+def device_addresses(cfg: Config) -> list[str]:
+    found = (re.match(r"ip address (\d+(?:\.\d+){3}) \d", ln.text) for ln in cfg.lines
+             if ln.parent and ln.parent.text.startswith("interface ") and not ln.parent.has(r"^shutdown$"))
+    return list(dict.fromkeys(m[1] for m in found if m))
+
+
+def add_hunt(f: Finding, rule: dict[str, Any], cfgs: list[Config], ln: Optional[Line]) -> None:
+    """Where to look on the wire. A config shows what was possible, traffic shows whether anyone did it."""
+    for h in rule.get("hunt", []):
+        m = re.search(h.get("match", "^"), f.evidence, re.I)
+        if not m or not re.search(h.get("match_detail", ""), f.detail or "") or (ln and "skip_child" in h and ln.has(h["skip_child"])):
+            continue
+        peer = next((p[1] for c in (descendants(ln) if ln and "peer" in h else ()) if (p := re.search(h["peer"], c.text, re.I))), None)
+        vals = {"peer": peer or "a peer this config does not name", **{str(n): m[n] or "" for n in range(1, m.re.groups + 1)}}
+        f.hunt_url, f.hunt_row = h.get("url"), h.get("row")
+        f.hunt_for = re.sub(r"\{(\w+)\}", lambda k: vals[k[1]], h["look"])
+        f.hunt_addresses = list(dict.fromkeys(a for c in cfgs for a in device_addresses(c)))
+        return
+
+
 def evaluate(cfg: Config, doc: dict[str, Any]) -> list[Finding]:
     out: list[Finding] = []
     found = list(secrets(cfg))
@@ -375,6 +414,7 @@ def evaluate(cfg: Config, doc: dict[str, Any]) -> list[Finding]:
 
     def add(rule: dict[str, Any], ln: Optional[Line], detail: Optional[str] = None) -> None:
         out.append(make_finding(rule, cfg.hostname, cfg.file, ln, detail))
+        add_hunt(out[-1], rule, [cfg], ln)
 
     for rule in doc["rules"]:
         check = rule["check_type"]
@@ -736,6 +776,10 @@ def render_text(rep: dict[str, Any]) -> str:
             if len(fs) > 8:
                 out.append(f"    ... {len(fs) - 8} more, see json or csv output")
             out.append(f"    fix: {f0['remediation']}" if kind == "misconfig" else f"    check: {f0['remediation']}")
+            for look in dict.fromkeys((f["hunt_for"], f["hunt_row"], f["hunt_url"]) for f in fs if f["hunt_for"]):
+                out.append(f"    hunt: {look[0]}" + (f"\n          TONK NET, {look[1]}: {look[2]}" if look[2] else ""))
+            if any(f["hunt_for"] for f in fs) and f0["hunt_addresses"]:
+                out.append(f"          device addresses: {', '.join(f0['hunt_addresses'])}")
             out.append(f"    att&ck: {', '.join(f0['mitre'])}" if f0["mitre"] else "    att&ck: none, resilience issue")
 
     if rep["drift"] is not None:
@@ -856,7 +900,10 @@ def build_report(cfgs: list[Config], doc: dict[str, Any], base: Optional[list[Co
 
     for rule in doc["rules"]:
         if len(cfgs) > 1 and rule["check_type"] in FLEET_CHECKS:
-            findings += FLEET_CHECKS[rule["check_type"]](cfgs, rule)
+            for f in FLEET_CHECKS[rule["check_type"]](cfgs, rule):
+                named = set(re.findall(r"(\S+?):\d+\b", f"{f.evidence} {f.detail or ''}"))   # HOST:line
+                add_hunt(f, rule, [c for c in cfgs if c.hostname in named], None)
+                findings.append(f)
 
     findings.sort(key=lambda f: (SEVERITIES.index(f.severity), f.device, f.rule_id, f.line or 0))
     rows = [asdict(f) for f in findings]

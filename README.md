@@ -22,6 +22,8 @@ Drop, paste or `load` a config. Click a finding and it opens beside the list wit
 | `sh drift` | What changed since the baseline |
 | `sh topo` | Links between the loaded devices, and where they disagree |
 | `sh rem`, `copy rem SW1 clipboard` | Fix commands for open findings |
+| `sh fin huntable` | Findings you can chase in traffic, with a link to the matching TONK NET row |
+| `copy addresses SW1` | A device's IPs, for `$NETWORK_DEVICES` in TONK |
 | `copy fix 3` | One finding's commands to the clipboard. Tier 2 copies commented out. |
 | `copy findings csv` or `json` | Export findings with review status |
 | `enable` / `disable` | Show secrets, with type 7 decoded, or mask them again |
@@ -64,6 +66,12 @@ Fixes come in three groups, because a blind paste can lock you out of the device
 
 Nothing in the output saves the config.
 
+## From a finding to a hunt
+
+A config shows what a device allows. Traffic shows whether anyone used it. Where the two meet, a finding has a **Hunt it on TONK** section with what to look for, filled in with the tunnel peer or port from the config, the device's addresses, and a link to the matching NET row. The link carries only the technique ID, never anything from the config.
+
+Findings with nothing to see on the wire have no section. If the traffic matters but NET has no row that covers it, the finding says so instead of linking a near match.
+
 ## Limits
 
 - Trunks are paired only when each end's description names the other's hostname, and only one port on each side does. Other trunks are not compared.
@@ -86,7 +94,7 @@ Rules live in `rules/ios_xe.json`. Patterns are case-insensitive and match text 
 | `child_missing` | A block matching `parent` has no line matching `pattern`. Shut interfaces are skipped. |
 | `secret_type` | A secret of the listed kind is stored as one of the listed types. |
 
-`fix` gives the commands, filled in from the finding with `{block}` (the parent line), `{0}` (the evidence) or `{1}` (a group in `match`). `fix_tier` is required on every rule. A `verify` fix also needs a `precheck` (a `show` command) and a `risk_note`, set on the rule or on one fix. `when` limits where a rule applies and `unless` suppresses it. Both take `global`, `child` and `any` pattern lists. Add a triggering config to `FIRES` in the tests; the suite fails if a rule has none.
+`fix` gives the commands, filled in from the finding with `{block}` (the parent line), `{0}` (the evidence) or `{1}` (a group in `match`). `hunt` gives the TONK link: `look` (what to search for), `url` and `row` together if NET covers it, plus `peer` to pull an address from the block and `match_detail` to pick by the finding's detail. Check links with `python3 tools/check-hunt-links.py ../hunt-reference`. `fix_tier` is required on every rule. A `verify` fix also needs a `precheck` (a `show` command) and a `risk_note`, set on the rule or on one fix. `when` limits where a rule applies and `unless` suppresses it. Both take `global`, `child` and `any` pattern lists. Add a triggering config to `FIRES` in the tests; the suite fails if a rule has none.
 
 ```
 python3 tools/build-data.py               # after any change to rules/ or samples/
