@@ -245,8 +245,8 @@ function findingRows(g, at) {
   const hunts = [...new Map(g.hits.filter(h => h.hunt_for).map(h => [h.hunt_for, h])).values()];
   if (hunts.length) {
     rows.push(line(""), line(bright("Hunt it on TONK")));
-    for (const h of hunts) {
-      if (h.hunt_url) rows.push(R("ev", { t: `NET: ${h.hunt_row} \u2197`, href: h.hunt_url }));
+    for (const [i, h] of hunts.entries()) {
+      if (h.hunt_url && h.hunt_url !== (hunts[i - 1] || {}).hunt_url) rows.push(R("ev", { t: `NET: ${h.hunt_row} \u2197`, href: h.hunt_url }));
       rows.push(R("ev", h.hunt_for));
     }
     const ips = hunts[0].hunt_addresses;

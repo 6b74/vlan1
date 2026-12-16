@@ -3,7 +3,7 @@
 (function (root) {
 "use strict";
 
-const VERSION = "0.3.0";
+const VERSION = "0.3.1";
 const SEVERITIES = ["CRITICAL", "HIGH", "MEDIUM", "LOW"];
 class InputError extends Error {}
 const cache = new Map();
