@@ -54,6 +54,10 @@ FIRES = {
     "LOOP-008": "router ospf 1\n redistribute eigrp 10 subnets\n",
     "LOOP-009": "interface Tunnel1\n no ip split-horizon eigrp 10\n",
     "LOG-001": "", "LOG-002": "no logging on\n", "LOG-003": "", "LOG-004": "", "LOG-005": "",
+    "CRED-007": "username bob nopassword\n", "MGMT-015": "line vty 0 4\n access-class NOPE in\n",
+    "L2-006": ACCESS + "interface Gi1/0/2\n description spare\n",
+    "LOOP-011": ACCESS + " spanning-tree bpduguard disable\n", "LOG-006": "logging trap critical\n", "LOG-007": "",
+    "LOG-008": "archive\n log config\n  logging enable\n  notify syslog\n",
     "HUNT-001": "username cisco_tac_admin privilege 15 secret 9 $9$x\n",
     "HUNT-002": "username bob privilege 15 secret 9 $9$x\n",
     "HUNT-003": "monitor session 1 type erspan-source\n destination\n  erspan-id 10\n  ip address 198.51.100.9\n", "HUNT-004": "interface Tunnel0\n ip address 10.1.1.1 255.255.255.0\n",
@@ -139,7 +143,8 @@ class Secrets(unittest.TestCase):
                  f"ip ospf authentication-key {s}", f"neighbor 10.1.1.1 password 7 {s}", f"standby 1 authentication md5 key-string {s}",
                  f"crypto isakmp key {s} address 0.0.0.0", f"pre-shared-key local {s}", f"pre-shared-key {s}",
                  f"pre-shared-key address 10.0.0.1 255.255.255.0 key {s}",
-                 f"ntp authentication-key 1 md5 {s} 7", f"ip ftp password {s}", f"ppp chap password 0 {s}", f"area 0 virtual-link 1.1.1.1 authentication-key {s}",
+                 f"ntp authentication-key 1 md5 {s} 7", f"client 10.1.1.1 server-key 7 {s}", f"ip nhrp authentication {s}",
+                 f"standby 1 authentication {s}", f"vrrp 1 authentication {s}", f"address ipv4 10.1.1.1 key {s}", f"ip ftp password {s}", f"ppp chap password 0 {s}", f"area 0 virtual-link 1.1.1.1 authentication-key {s}",
                  f"snmp-server user u g v3 auth sha {s} priv aes 128 {s}", f"boot network ftp://u:{s}@10.0.0.1/x", f"some new thing password {s}"]
         for ln in lines:
             with self.subTest(ln):
@@ -150,7 +155,7 @@ class Secrets(unittest.TestCase):
             self.assertNotIn(s, fmt(audit.build_report([b], DOC, [a])))
 
     def test_redaction_leaves_ordinary_lines_alone(self):
-        for ln in ("service password-encryption", "key chain OSPF", "key 1", "aaa authentication login default group tacacs+ local",
+        for ln in ("service password-encryption", "key chain OSPF", "key 1", "standby 1 authentication md5 key-chain K", "login authentication default", "authentication pre-share", "aaa authentication login default group tacacs+ local",
                    "snmp-server host 10.1.1.1 version 3 priv bob", "no ip http server", "login local"):
             self.assertEqual(audit.redact(ln), ln)
 
@@ -222,7 +227,7 @@ class Fixes(unittest.TestCase):
 
     def test_ready_block_is_only_safe_commands(self):
         allowed = ("configure terminal", "end", "line ", " exec-timeout", "no service ", "spanning-tree loopguard default",
-                   "logging ", "service timestamps ")
+                   "logging ", "service timestamps ", "archive", " log config", "  hidekeys")
         for rid, body in FIRES.items():
             with self.subTest(rid):
                 for show in (False, True):
@@ -271,7 +276,10 @@ class Hunt(unittest.TestCase):
         self.assertEqual(f.hunt_addresses, ["10.9.0.1"])
         self.assertTrue(f.hunt_url.endswith("c2.html#T1572"))
         self.assertIn("does not name", self.hunt(body + " ip mtu 1400\n", "HUNT-004").hunt_for)
-        self.assertIsNone(self.hunt(body + " tunnel mode ipsec ipv4\n", "HUNT-004").hunt_for, "IPsec is not GRE")
+        for enc in (" tunnel mode ipsec ipv4\n", " tunnel mode gre multipoint\n tunnel protection ipsec profile P\n"):
+            f = self.hunt(body + enc, "HUNT-004")
+            self.assertIn("ESP", f.hunt_for)
+            self.assertIsNone(f.hunt_url, "the GRE row cannot see inside IPsec")
 
     def test_erspan_peer_is_nested_and_local_span_has_no_wire_lead(self):
         self.assertIn("198.51.100.9", self.hunt(FIRES["HUNT-003"], "HUNT-003").hunt_for)
@@ -301,7 +309,7 @@ class Hunt(unittest.TestCase):
         self.assertIn("T1021.004", f["hunt_url"])
         self.assertEqual(f["hunt_addresses"], ["10.1.0.1", "10.2.0.1"], "R3 is not involved")
         comm = "snmp-server community Zx9-shared RO"
-        self.assertEqual(fleet("IOS-CRED-005", r(1, comm), r(2, comm))["hunt_row"], "SNMP Config Walk")
+        self.assertEqual(fleet("IOS-CRED-005", r(1, comm), r(2, comm))["hunt_url"].rsplit("/", 1)[1], "discovery.html#T1046_5")
         dup = "interface Vlan5\n ip address 10.5.0.1 255.255.255.0\n"
         self.assertIn("ARP for 10.5.0.1", fleet("IOS-NET-001", r(1, login, dup), r(2, login, dup))["hunt_for"])
 
@@ -309,6 +317,55 @@ class Hunt(unittest.TestCase):
         for f in audit.evaluate(cfg("snmp-server community public RW\nusername bob password cisco\n"), DOC):
             for word in ("public", "cisco"):
                 self.assertNotIn(word, (f.hunt_for or "").lower())
+
+
+class Regressions(unittest.TestCase):
+    """Each of these was once wrong."""
+    def test_rw_in_an_acl_name_is_not_write_access(self):
+        self.assertNotIn("IOS-MGMT-010", ids("snmp-server community x RO RW-ACL\n"))
+        self.assertIn("IOS-MGMT-010", ids("snmp-server community x view V RW 10\n"))
+
+    def test_snooping_needs_a_vlan_list(self):
+        self.assertIn("IOS-L2-005", ids(ACCESS + "ip dhcp snooping\n"))
+        self.assertNotIn("IOS-L2-005", ids(ACCESS + "ip dhcp snooping\nip dhcp snooping vlan 10\n"))
+
+    def test_undefined_and_empty_acls(self):
+        vty = "line vty 0 4\n access-class MGMT in vrf-also\n"
+        self.assertIn("IOS-MGMT-015", ids(vty))
+        self.assertIn("IOS-MGMT-015", ids("ip access-list standard MGMT\n remark todo\n" + vty))
+        for acl in ("ip access-list standard MGMT\n 10 permit 10.0.0.0 0.0.0.255\n", "ip access-list extended MGMT\n permit tcp any any eq 22\n"):
+            self.assertNotIn("IOS-MGMT-015", ids(acl + vty))
+        num = "access-list 10 permit 10.0.0.1\n"
+        for ref in ("snmp-server community x RO 10\n", "snmp-server community x view V RO 10\n", "ip http access-class ipv4 10\n",
+                    "interface Gi0/0\n ip access-group 10 in\n"):
+            self.assertIn("IOS-MGMT-015", ids(ref), ref)
+            self.assertNotIn("IOS-MGMT-015", ids(num + ref), ref)
+        for ref in ("snmp-server community x RO\n", "snmp-server community x\n", "snmp-server community x view V\n"):
+            self.assertNotIn("IOS-MGMT-015", ids(ref), ref)
+
+    def test_modeless_port_only_on_switches(self):
+        port = "interface Gi1/0/2\n description spare\n"
+        self.assertNotIn("IOS-L2-006", ids(port), "a router")
+        for body in (" no switchport\n", " no ip address\n", " shutdown\n", " channel-group 1 mode active\n", " source template T\n"):
+            self.assertNotIn("IOS-L2-006", ids(ACCESS + port + body), body)
+
+    def test_password_outside_a_line_is_a_key(self):
+        got = ids("crypto pki trustpoint T\n password 7 0822455D0A16\n")
+        self.assertNotIn("IOS-CRED-002", got)
+        self.assertIn("IOS-CRED-004", got)
+
+    def test_console_findings_have_no_network_hunt(self):
+        for body in ("line con 0\n privilege level 15\n", "line con 0\n password cisco\n"):
+            for f in audit.evaluate(cfg(body), DOC):
+                if f.rule_id in ("IOS-MGMT-007", "IOS-CRED-001"):
+                    self.assertIsNone(f.hunt_for)
+
+    def test_syslog_hunt_admits_when_it_cannot_see_the_device(self):
+        user, host = "username bob privilege 15 secret 9 $9$x\n", "logging host 10.0.0.5\n"
+        text = lambda b: next(f.hunt_for for f in audit.evaluate(cfg(b), DOC) if f.rule_id == "IOS-HUNT-002")  # noqa: E731
+        self.assertIn("no remote syslog", text(user))
+        self.assertIn("too low", text(user + host + "logging trap critical\n"))
+        self.assertTrue(text(user + host).endswith("changed."))
 
 
 class Baseline(unittest.TestCase):

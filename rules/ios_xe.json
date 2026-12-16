@@ -3,6 +3,22 @@
   "platform": "Cisco IOS / IOS-XE",
   "attack_version": "20.1",
   "known_values": ["cisco", "admin", "administrator", "password", "passw0rd", "password1", "p@ssw0rd", "cisco123", "cisco1234", "cisco12345", "admin123", "secret", "changeme", "default", "router", "switch", "letmein", "root", "toor", "test", "guest", "user", "1234", "12345", "123456", "12345678", "public", "private", "community", "snmp", "snmpd", "manager", "monitor", "read", "write", "readonly", "readwrite", "all", "secret123", "tacacs", "radius", "cisco!", "c1sco", "c1sc0", "class", "san-fran", "ilmi"],
+  "hunt_caveats": {
+    "https://tonk.6b74.dev/net/lateral.html#T1059.008": [
+      {
+        "unless": {
+          "global": ["^logging (host |\\d)"]
+        },
+        "text": "This device sends no remote syslog, so that row finds nothing for it. Read its local log instead."
+      },
+      {
+        "when": {
+          "global": ["^logging trap (emergencies|alerts|critical|errors|warnings|[0-4])$"]
+        },
+        "text": "Its syslog level is too low to send config changes, so that row finds nothing for it. Read its local log instead."
+      }
+    ]
+  },
   "rules": [
     {
       "rule_id": "IOS-CRED-001",
@@ -55,15 +71,22 @@
       "hunt": [
         {
           "match": "^snmp-server community ",
-          "url": "https://tonk.6b74.dev/net/collection.html#T1602.002",
-          "row": "SNMP Config Walk",
-          "look": "SNMP to this device from anything but your pollers. With write access, also look for TFTP leaving the device right after."
+          "url": "https://tonk.6b74.dev/net/discovery.html#T1046_5",
+          "row": "Service Banner Grabs & Version Probes",
+          "look": "SNMP to this device from anything but your pollers. This NET rule covers inside sources; for SNMP from the internet see T1590.004 on the Recon page."
         },
         {
           "match": "^(username|enable) ",
           "url": "https://tonk.6b74.dev/net/lateral.html#T1021.004_6",
           "row": "Admin Sessions into Network Devices (Any Port)",
           "look": "Logins to this device from anything but your admin hosts. The traffic shows the session, not which account was used, so match the times to AAA or syslog."
+        },
+        {
+          "match": "^password ",
+          "match_parent": "^line vty ",
+          "url": "https://tonk.6b74.dev/net/lateral.html#T1021.004_6",
+          "row": "Admin Sessions into Network Devices (Any Port)",
+          "look": "SSH or Telnet to this device from anything but your admin hosts. This password works for anyone who can reach the line."
         }
       ]
     },
@@ -121,7 +144,7 @@
         {
           "url": "https://tonk.6b74.dev/net/collection.html#T1602.002_1",
           "row": "Config File Transfer",
-          "look": "Config files leaving this device over TFTP or SCP. A hit means these passwords are out, so change them."
+          "look": "Config files leaving this device over TFTP. A hit means these passwords are out, so change them. SCP hides file names, so check SSH sessions leaving the device by size and destination."
         }
       ]
     },
@@ -179,7 +202,7 @@
         {
           "url": "https://tonk.6b74.dev/net/collection.html#T1602.002_1",
           "row": "Config File Transfer",
-          "look": "Config files leaving this device over TFTP or SCP. A hit means these hashes can be cracked offline, so change them."
+          "look": "Config files leaving this device over TFTP. A hit means these hashes can be cracked offline, so change them. SCP hides file names, so check SSH sessions leaving the device by size and destination."
         }
       ]
     },
@@ -206,7 +229,7 @@
         {
           "url": "https://tonk.6b74.dev/net/collection.html#T1602.002_1",
           "row": "Config File Transfer",
-          "look": "Config files leaving this device over TFTP or SCP. A hit means these keys are out, so change them on both ends."
+          "look": "Config files leaving this device over TFTP. A hit means these keys are out, so change them on both ends. SCP hides file names, so check SSH sessions leaving the device by size and destination."
         }
       ]
     },
@@ -229,9 +252,9 @@
         },
         {
           "match_detail": "\\(community\\)",
-          "url": "https://tonk.6b74.dev/net/collection.html#T1602.002",
-          "row": "SNMP Config Walk",
-          "look": "One SNMP source reaching several of these devices that is not one of your pollers."
+          "url": "https://tonk.6b74.dev/net/discovery.html#T1046_5",
+          "row": "Service Banner Grabs & Version Probes",
+          "look": "SNMP to these devices from anything but your pollers. This NET rule covers inside sources; for SNMP from the internet see T1590.004 on the Recon page."
         }
       ]
     },
@@ -251,6 +274,33 @@
       "fix": [
         {
           "lines": ["aaa new-model", "aaa authentication login default group tacacs+ local"]
+        }
+      ]
+    },
+    {
+      "rule_id": "IOS-CRED-007",
+      "title": "Account needs no password",
+      "kind": "misconfig",
+      "category": "credentials",
+      "severity": "CRITICAL",
+      "mitre": ["T1078.003"],
+      "check_type": "line",
+      "pattern": "^username \\S+ (.* )?nopassword\\b",
+      "remediation": "Give it a type 8 secret or remove it. 'nopassword' lets anyone in with the name alone.",
+      "fix": [
+        {
+          "match": "^username (\\S+) ",
+          "lines": ["username {1} algorithm-type sha256 secret <NEW-SECRET>"]
+        }
+      ],
+      "fix_tier": "verify",
+      "precheck": "show running-config | include ^username",
+      "risk_note": "Whatever logs in with this name today stops until it has the new secret.",
+      "hunt": [
+        {
+          "url": "https://tonk.6b74.dev/net/lateral.html#T1021.004_6",
+          "row": "Admin Sessions into Network Devices (Any Port)",
+          "look": "SSH, Telnet or web logins to this device from anything but your admin hosts. The name alone was enough, so treat each session as access."
         }
       ]
     },
@@ -452,7 +502,8 @@
         {
           "url": "https://tonk.6b74.dev/net/lateral.html#T1021.004_6",
           "row": "Admin Sessions into Network Devices (Any Port)",
-          "look": "SSH or Telnet to this device from anything but your admin hosts. Each session started with full control."
+          "look": "SSH or Telnet to this device from anything but your admin hosts. Each session started with full control.",
+          "match_parent": "^line vty "
         }
       ]
     },
@@ -462,7 +513,7 @@
       "kind": "misconfig",
       "category": "management",
       "severity": "MEDIUM",
-      "mitre": ["T1078"],
+      "mitre": [],
       "check_type": "line",
       "parent": "^line ",
       "pattern": "^exec-timeout 0( 0)?$",
@@ -501,7 +552,7 @@
       "severity": "HIGH",
       "mitre": ["T1602.001", "T1602.002"],
       "check_type": "line",
-      "pattern": "^snmp-server community \\S+ (.* )?RW\\b",
+      "pattern": "^snmp-server community \\S+( view \\S+)? RW( |$)",
       "remediation": "Remove it. A write community can copy off or replace the running-config. Use SNMPv3 authPriv.",
       "fix_tier": "verify",
       "precheck": "show snmp",
@@ -516,7 +567,7 @@
         {
           "url": "https://tonk.6b74.dev/net/collection.html#T1602.002",
           "row": "SNMP Config Walk",
-          "look": "SNMP to this device from anything but your pollers. With write access, also look for TFTP leaving the device right after."
+          "look": "Config copies triggered over SNMP, which this community allows, then TFTP leaving the device right after."
         }
       ]
     },
@@ -541,9 +592,9 @@
       ],
       "hunt": [
         {
-          "url": "https://tonk.6b74.dev/net/collection.html#T1602.002",
-          "row": "SNMP Config Walk",
-          "look": "SNMP to this device from anything but your pollers. With write access, also look for TFTP leaving the device right after."
+          "url": "https://tonk.6b74.dev/net/discovery.html#T1046_5",
+          "row": "Service Banner Grabs & Version Probes",
+          "look": "SNMP to this device from anything but your pollers. This NET rule covers inside sources; for SNMP from the internet see T1590.004 on the Recon page."
         }
       ]
     },
@@ -598,7 +649,7 @@
         {
           "url": "https://tonk.6b74.dev/net/collection.html#T1602.002_1",
           "row": "Config File Transfer",
-          "look": "TFTP (UDP 69) with this device, and who is asking for files."
+          "look": "Who is asking this device for files over TFTP (UDP 69). Use the row's tshark block: its other searches only cover files leaving a device."
         }
       ]
     },
@@ -608,7 +659,7 @@
       "kind": "misconfig",
       "category": "management",
       "severity": "LOW",
-      "mitre": ["T1190"],
+      "mitre": [],
       "check_type": "line",
       "pattern": "^(service (tcp|udp)-small-servers|service finger|ip finger|service pad|ip identd|ip bootp server|service config)\\b",
       "remediation": "Disable with the 'no' form of the command.",
@@ -616,6 +667,32 @@
       "fix": [
         {
           "lines": ["no {0}"]
+        }
+      ]
+    },
+    {
+      "rule_id": "IOS-MGMT-015",
+      "title": "Access list is applied but not defined",
+      "kind": "misconfig",
+      "category": "management",
+      "severity": "MEDIUM",
+      "mitre": [],
+      "check_type": "acl_undefined",
+      "refs": ["^(?:ipv6 )?access-class (\\S+) (?:in|out)\\b", "^ip http access-class (?:ipv[46] )?(\\S+)$", "^(?:ip|ipv6) (?:access-group|traffic-filter) (\\S+) (?:in|out)\\b", "^snmp-server community \\S+(?: view \\S+)?(?: R[OW])?(?: ipv6 \\S+)? (?!(?:view|ipv6|RO|RW)\\b)(\\S+)$"],
+      "remediation": "Define the list or fix the name. Most releases let everyone through a list that does not exist, and some older ones block everyone.",
+      "fix_tier": "investigate",
+      "hunt": [
+        {
+          "match": "^snmp-server ",
+          "url": "https://tonk.6b74.dev/net/discovery.html#T1046_5",
+          "row": "Service Banner Grabs & Version Probes",
+          "look": "SNMP to this device from anything but your pollers. This NET rule covers inside sources; for SNMP from the internet see T1590.004 on the Recon page."
+        },
+        {
+          "match": "^((ipv6 )?access-class|ip http) ",
+          "url": "https://tonk.6b74.dev/net/lateral.html#T1021.004_6",
+          "row": "Admin Sessions into Network Devices (Any Port)",
+          "look": "Logins to this device from anything but your admin hosts. The list that should limit them may not be limiting anyone."
         }
       ]
     },
@@ -715,17 +792,17 @@
     },
     {
       "rule_id": "IOS-L2-005",
-      "title": "DHCP snooping not enabled",
+      "title": "DHCP snooping not enabled on any VLAN",
       "kind": "misconfig",
       "category": "layer2",
       "severity": "MEDIUM",
       "mitre": ["T1557.003"],
       "check_type": "missing",
-      "pattern": "^ip dhcp snooping$",
+      "pattern": "^(?!)",
       "when": {
         "any": ["^switchport mode access$"]
       },
-      "remediation": "Configure 'ip dhcp snooping', 'ip dhcp snooping vlan <list>', and trust only uplinks.",
+      "remediation": "It takes both 'ip dhcp snooping' and 'ip dhcp snooping vlan <list>'. With only the first, no VLAN is protected. Trust only uplinks.",
       "fix_tier": "verify",
       "precheck": "show ip dhcp snooping",
       "risk_note": "Clients stop getting addresses unless uplinks are trusted first with ip dhcp snooping trust.",
@@ -740,7 +817,52 @@
           "row": "Rogue DHCPv4 Server",
           "look": "DHCP offers in this device's VLANs from anything but your own servers and relays."
         }
+      ],
+      "unless": [
+        {
+          "global": ["^ip dhcp snooping$", "^ip dhcp snooping vlan \\S"]
+        }
       ]
+    },
+    {
+      "rule_id": "IOS-L2-006",
+      "title": "Switch port has no mode set",
+      "kind": "lead",
+      "category": "layer2",
+      "severity": "MEDIUM",
+      "mitre": ["T1599"],
+      "check_type": "child_missing",
+      "parent": "^interface (?!Vlan|Loopback|Tunnel|Null|BDI|Port-channel|AppGigabit|\\S+\\.\\d+$)\\S+",
+      "pattern": "^switchport mode ",
+      "when": {
+        "any": ["^switchport mode "]
+      },
+      "unless": [
+        {
+          "child": ["^no switchport$"]
+        },
+        {
+          "child": ["^(no )?ip address"]
+        },
+        {
+          "child": ["^(ip )?vrf forwarding "]
+        },
+        {
+          "child": ["^channel-group "]
+        },
+        {
+          "child": ["^source template "]
+        }
+      ],
+      "remediation": "The config does not show the default, which on many Catalysts is dynamic auto: the port becomes a trunk if the other end asks. Check 'show interfaces switchport', then set a mode or shut the port.",
+      "fix": [
+        {
+          "lines": ["{block}", " switchport mode access", " switchport nonegotiate"]
+        }
+      ],
+      "fix_tier": "verify",
+      "precheck": "show interfaces switchport",
+      "risk_note": "If the port is trunking right now, every VLAN but one is cut off."
     },
     {
       "rule_id": "IOS-LOOP-001",
@@ -952,6 +1074,33 @@
       "fix_tier": "investigate"
     },
     {
+      "rule_id": "IOS-LOOP-011",
+      "title": "BPDU guard switched off on a port",
+      "kind": "misconfig",
+      "category": "loops",
+      "severity": "MEDIUM",
+      "mitre": ["T1557"],
+      "check_type": "line",
+      "parent": "^interface (?!Vlan|Loopback|Tunnel|Null|BDI)\\S+",
+      "pattern": "^spanning-tree bpduguard disable$",
+      "remediation": "This overrides the global default. Re-enable it unless a switch belongs on this port.",
+      "fix": [
+        {
+          "lines": ["{block}", " spanning-tree bpduguard enable"]
+        }
+      ],
+      "fix_tier": "verify",
+      "precheck": "show cdp neighbors",
+      "risk_note": "A port with a switch behind it shuts immediately (err-disabled).",
+      "hunt": [
+        {
+          "url": "https://tonk.6b74.dev/net/initial_access.html#T1200_5",
+          "row": "LLDP / CDP",
+          "look": "An LLDP speaker behind this device that is not in your switch inventory. The NET queries do not cover CDP, so a clean result is weak evidence."
+        }
+      ]
+    },
+    {
       "rule_id": "IOS-LOG-001",
       "title": "No remote syslog server",
       "kind": "misconfig",
@@ -1022,7 +1171,7 @@
       "severity": "LOW",
       "mitre": [],
       "check_type": "missing",
-      "pattern": "^ntp (server|peer) ",
+      "pattern": "^s?ntp (server|peer) ",
       "remediation": "Configure 'ntp server <ip>'. Device logs cannot be lined up with Zeek or Arkime without it.",
       "fix_tier": "verify",
       "precheck": "show ntp associations",
@@ -1051,6 +1200,72 @@
       ]
     },
     {
+      "rule_id": "IOS-LOG-006",
+      "title": "Syslog level hides config changes",
+      "kind": "misconfig",
+      "category": "logging",
+      "severity": "MEDIUM",
+      "mitre": [],
+      "check_type": "line",
+      "pattern": "^logging trap (emergencies|alerts|critical|errors|warnings|[0-4])$",
+      "remediation": "Config changes and logins are logged at level 5 (notifications), so this server never gets them. Use notifications or informational.",
+      "fix": [
+        {
+          "lines": ["logging trap notifications"]
+        }
+      ],
+      "fix_tier": "verify",
+      "precheck": "show logging",
+      "risk_note": "Sends more messages. Make sure the collector and any slow link can take it."
+    },
+    {
+      "rule_id": "IOS-LOG-007",
+      "title": "Config commands are not sent to syslog",
+      "kind": "lead",
+      "category": "logging",
+      "severity": "LOW",
+      "mitre": ["T1690"],
+      "check_type": "missing",
+      "pattern": "^(?!)",
+      "unless": [
+        {
+          "any": ["^notify syslog\\b"]
+        }
+      ],
+      "remediation": "Without it, syslog says who changed the config but not what they typed. Fine if TACACS+ records commands instead.",
+      "fix": [
+        {
+          "lines": ["archive", " log config", "  logging enable", "  hidekeys", "  notify syslog"]
+        }
+      ],
+      "fix_tier": "verify",
+      "precheck": "show archive log config all",
+      "risk_note": "Every config command goes to syslog, usually in cleartext. Keep hidekeys, which leaves the passwords out."
+    },
+    {
+      "rule_id": "IOS-LOG-008",
+      "title": "Passwords may be sent in command logging",
+      "kind": "misconfig",
+      "category": "logging",
+      "severity": "MEDIUM",
+      "mitre": ["T1552"],
+      "check_type": "line",
+      "any_depth": true,
+      "pattern": "^notify syslog\\b",
+      "unless": [
+        {
+          "child": ["^hidekeys$"]
+        }
+      ],
+      "remediation": "Add 'hidekeys' under 'archive' and 'log config'. Without it, a password typed in config mode is sent to the syslog server in cleartext.",
+      "fix": [
+        {
+          "lines": ["archive", " log config", "  hidekeys"]
+        }
+      ],
+      "fix_tier": "safe"
+    },
+    {
       "rule_id": "IOS-HUNT-001",
       "title": "Account name used in CVE-2023-20198 intrusions",
       "kind": "lead",
@@ -1059,7 +1274,7 @@
       "mitre": ["T1136.001"],
       "check_type": "line",
       "pattern": "^username (cisco_tac_admin|cisco_support|cisco_sys_manager)\\b",
-      "remediation": "Reported by Cisco and Talos as attacker-created. Preserve the config and logs before touching the device.",
+      "remediation": "Reported by Cisco and Talos as attacker-created. Preserve the config and logs before touching the device. A config without these names proves little: Talos saw them deleted afterwards and the logs cleared.",
       "fix_tier": "investigate",
       "hunt": [
         {
@@ -1124,11 +1339,16 @@
       "fix_tier": "investigate",
       "hunt": [
         {
-          "skip_child": "^tunnel mode (?!gre)",
+          "skip_child": "^tunnel (mode (?!gre)|protection )",
           "url": "https://tonk.6b74.dev/net/c2.html#T1572",
           "row": "GRE Tunnel via Device Config",
           "peer": "^tunnel destination (\\S+)",
           "look": "GRE (IP protocol 47) between this device and {peer}. Compare the start time with the last config change."
+        },
+        {
+          "match_child": "^tunnel (mode ipsec|protection )",
+          "peer": "^tunnel destination (\\S+)",
+          "look": "This tunnel is encrypted, so the NET GRE row will not show it. Look for ESP (IP protocol 50) or UDP 4500 between this device and {peer}."
         }
       ]
     },
@@ -1231,7 +1451,7 @@
       "mitre": ["T1686.002"],
       "check_type": "line",
       "any_depth": true,
-      "pattern": "^((access-list \\d+|\\d+) )?permit (ip )?any( any)?( log)?$",
+      "pattern": "^((access-list \\d+|\\d+) )?permit ((ip|ipv6) )?any( any)?( log(-input)?)?$",
       "remediation": "Often the normal last line of a filter. Worth a look if it sits above a deny or is new since baseline.",
       "fix_tier": "investigate",
       "hunt": [
