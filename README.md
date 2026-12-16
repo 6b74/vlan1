@@ -51,7 +51,7 @@ Exit codes: 0 finished, 1 `--fail-on` was hit, 2 something could not be audited.
 
 Capture with `terminal length 0`, then `show running-config`, through to the `end` line.
 
-A `show tech-support` works too. Only its `show running-config` section is read, and line numbers match the file. By default the device replaces secrets with `<removed>`, so default, guessable and reused passwords cannot be checked, and the report says so. `show tech-support password` keeps them in, which makes that file as sensitive as the config.
+A `show tech-support` works too. Only its `show running-config` section is read, and line numbers match the file. By default the device replaces secrets with `<removed>`, so default, guessable and reused passwords cannot be checked, and the report says so. The same goes for configs cleaned with `****`, `xxxx`, `REDACTED` or anything in `< >`. `show tech-support password` keeps them in, which makes that file as sensitive as the config.
 
 ## Reading the results
 

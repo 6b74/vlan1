@@ -678,7 +678,7 @@
       "severity": "MEDIUM",
       "mitre": [],
       "check_type": "acl_undefined",
-      "refs": ["^(?:ipv6 )?access-class (\\S+) (?:in|out)\\b", "^ip http access-class (?:ipv[46] )?(\\S+)$", "^(?:ip|ipv6) (?:access-group|traffic-filter) (\\S+) (?:in|out)\\b", "^snmp-server community \\S+(?: view \\S+)?(?: R[OW])?(?: ipv6 \\S+)? (?!(?:view|ipv6|RO|RW)\\b)(\\S+)$"],
+      "refs": ["^(?:ipv6 )?access-class (\\S+) (?:in|out)\\b", "^ip http access-class (?:ipv[46] )?(\\S+)$", "^(?:ip|ipv6) (?:access-group|traffic-filter) (\\S+) (?:in|out)\\b", "^snmp-server community \\S+(?: view \\S+)?(?: R[OW])?(?: ipv6 \\S+)? (?!(?:view|ipv6|RO|RW)\\b)(\\S+)$", "^snmp-server community \\S+ (?:.* )?ipv6 (\\S+)", "^snmp-server group .* access (?:ipv6 \\S+ )?(?!ipv6\\b)(\\S+)$", "^snmp-server group .* access ipv6 (\\S+)", "^ntp access-group (?:ipv[46] )?(?:peer|query-only|serve-only|serve) (\\S+)"],
       "remediation": "Define the list or fix the name. Most releases let everyone through a list that does not exist, and some older ones block everyone.",
       "fix_tier": "investigate",
       "hunt": [

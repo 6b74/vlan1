@@ -54,6 +54,7 @@ button.port:hover { border-color: var(--cable); }
 .paste { color: var(--bright); background: #16202b; }
 .fixhead { color: var(--cable); } .check-cmd { color: var(--text); }
 .topo { display: grid; grid-template-columns: minmax(0, 78ch) 16ch minmax(0, 1fr); gap: 0 2ch; }
+.split .topo { grid-template-columns: minmax(0, 1fr) 12ch 15ch; }   /* the problem column must never collapse */
 .drophere { margin: 14px 0; padding: 22px 18px; border: 1px dashed var(--cable); border-radius: 3px; display: flex; flex-wrap: wrap; gap: 8px 22px; max-width: 110ch; }
 .drophere > :first-child, .drophere > :last-child { flex-basis: 100%; }
 a { color: var(--cable); }

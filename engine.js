@@ -3,7 +3,7 @@
 (function (root) {
 "use strict";
 
-const VERSION = "0.5.0";
+const VERSION = "0.5.1";
 const SEVERITIES = ["CRITICAL", "HIGH", "MEDIUM", "LOW"];
 class InputError extends Error {}
 const cache = new Map();
@@ -25,7 +25,8 @@ const UNSUPPORTED = [
 ];
 const IOS_HINT = /^(hostname|interface|line (con|vty|aux)|ip (route|http|ssh|access-list)|router|snmp-server|enable (secret|password)|username|service|aaa|vlan|spanning-tree|logging|access-list) ?/i;
 const SECTION = /^-{5,} show (.+?) -{5,}$/i;   // how show tech titles each command
-const REMOVED = "<removed>";   // what show tech prints in place of a secret
+// What show tech, TAC and cleanup scripts leave in place of a secret. Never a value to compare or guess.
+const PLACEHOLDER = /^(\*+|x{4,}|redacted|removed|sanitized|<[^<>\s]+>)$/i;
 const NOISE = /^(Building configuration|Current configuration|Using \d+ out of|ntp clock-period)/i;
 const BANNER = /^banner (?:motd|login|exec|incoming|prompt-timeout|slip-ppp)\s+(\^C|\S)(.*)$/i;
 
@@ -101,8 +102,8 @@ function parse(file, bytes, sha256) {
     throw new InputError("indentation is gone, so interface and line blocks cannot be read; re-export it");
   if (!ended) warnings.push("no 'end' line, capture may be truncated; treat 'missing' findings with care");
   if (lines.some(l => l.text.startsWith("source template "))) warnings.push("interface templates are in use and are not expanded; check ports that use one by hand");
-  const gone = lines.filter(l => l.text.includes(REMOVED)).length;
-  if (gone) warnings.push(`${gone} line${gone > 1 ? "s have" : " has"} secrets shown as ${REMOVED}, as show tech does by default; default, guessable and reused passwords were not checked there`);
+  const gone = blanked({ lines });
+  if (gone) warnings.push(`${gone} line${gone > 1 ? "s have" : " has"} a placeholder where the secret was (show tech does this by default); default, guessable and reused passwords were not checked there`);
   const h = lines.find(l => /^hostname \S/.test(l.text));
   const stem = file.split("/").pop().replace(/(.)\.[^.]*$/, "$1");
   return { file, sha256: sha256 || null, hostname: h ? h.text.split(/\s+/)[1] : stem, lines, src, first: start + 1, last, warnings,
@@ -160,10 +161,11 @@ function secrets(cfg) {
   }
   return out;
 }
-const plaintext = s => s.value === REMOVED ? null : s.type === "0" ? s.value : s.type === "7" ? decodeType7(s.value) : null;
+const blanked = cfg => secrets(cfg).filter(s => PLACEHOLDER.test(s.value)).length;   // secrets replaced before capture
+const plaintext = s => PLACEHOLDER.test(s.value) ? null : s.type === "0" ? s.value : s.type === "7" ? decodeType7(s.value) : null;
 function redact(text) {
   const hit = matchSecret(text);
-  if (hit && hit[1].groups.v === REMOVED) return text;
+  if (hit && PLACEHOLDER.test(hit[1].groups.v)) return text;
   if (hit) { const [a, b] = hit[1].indices.groups.v; return text.slice(0, a) + "<redacted>" + text.slice(b); }
   return text.replace(FALLBACK, "$1<redacted>").replace(URL_CREDS, "$1<redacted>@");
 }
@@ -245,9 +247,10 @@ function evaluate(cfg, doc) {
     } else if (check === "acl_undefined") {
       const have = definedAcls(cfg);
       for (const ln of cfg.lines) {
-        let m = null;
-        for (const p of rule.refs) if ((m = rx(p).exec(ln.text))) break;
-        if (m && !have.has(m[1]) && applies(rule, cfg, ln.parent || ln)) add(rule, ln, `no access list ${m[1]} with any entries`);
+        for (const p of rule.refs) {   // one line can name an IPv4 and an IPv6 list
+          const m = rx(p).exec(ln.text);
+          if (m && !have.has(m[1]) && applies(rule, cfg, ln.parent || ln)) add(rule, ln, `no access list ${m[1]} with any entries`);
+        }
       }
     } else if (check === "secret_type") {
       for (const s of found)
@@ -269,7 +272,7 @@ function evaluate(cfg, doc) {
 // ---- cross-device ----------------------------------------------------------
 function secretReuse(cfgs, rule) {
   const seen = new Map();
-  for (const c of cfgs) for (const s of secrets(c)) if (s.value !== REMOVED) {
+  for (const c of cfgs) for (const s of secrets(c)) if (!PLACEHOLDER.test(s.value)) {
     const k = plaintext(s) || `${s.type}:${s.value}`;
     if (!seen.has(k)) seen.set(k, []);
     seen.get(k).push([c, s]);
@@ -530,8 +533,7 @@ function buildReport(cfgs, doc, base, errors, rulesFile, showSecrets) {
       if (!old) c.warnings.push("no baseline for this hostname, drift not checked");
       else {
         if (old.hostname !== c.hostname) c.warnings.push(`baseline hostname is ${old.hostname}, compared anyway`);
-        const gone = x => x.lines.some(l => l.text.includes(REMOVED));
-        if (gone(c) !== gone(old)) c.warnings.push(`only one of this config and its baseline has secrets shown as ${REMOVED}, so those lines show as changed`);
+        if (!blanked(c) !== !blanked(old)) c.warnings.push(`only one of this config and its baseline has placeholders where its secrets were, so those lines show as changed`);
         const id = f => JSON.stringify([f.rule_id, f.parent, f.evidence]), before = new Set(evaluate(old, doc).map(id));
         for (const f of mine) f.new = !before.has(id(f));
         changes.push(...drift(old, c));
@@ -566,7 +568,7 @@ function fixLines(f, rule) {   // {text, tier, check, risk}, or null when the an
     if (!m) continue;
     const text = fix.lines.map(l => l.replace(/\{(\w+)\}/g, (_, k) => k === "block" ? f.parent || f.evidence : m[+k] || "")).join("\n");
     const check = fix.precheck || rule.precheck || "", risk = fix.risk_note || rule.risk_note || "";
-    const masked = text.includes("<redacted>"), removed = text.includes(REMOVED);
+    const masked = text.includes("<redacted>"), words = text.split(/\s+/), removed = f.evidence.split(/\s+/).some(w => w !== "<redacted>" && PLACEHOLDER.test(w) && words.includes(w));
     return { text, tier: rule.fix_tier, check, ready: rule.fix_tier === "safe" && !masked && !removed,
       risk: (removed ? "This capture has its secrets removed, so fill this in from the device. " : "") + (masked ? "Secrets are masked, so unmask them to fill this in. " : "") + risk };
   }

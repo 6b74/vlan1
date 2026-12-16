@@ -353,6 +353,13 @@ class Regressions(unittest.TestCase):
                     "interface Gi0/0\n ip access-group 10 in\n"):
             self.assertIn("IOS-MGMT-015", ids(ref), ref)
             self.assertNotIn("IOS-MGMT-015", ids(num + ref), ref)
+        v6 = "ipv6 access-list V6\n permit ipv6 2001:DB8::/64 any\n"
+        for ref in ("snmp-server community x RO ipv6 V6 10\n", "snmp-server group G v3 priv access ipv6 V6 10\n"):
+            for acls, want in (("", 2), (num, 1), (v6, 1), (num + v6, 0)):
+                self.assertEqual(sum(f.rule_id == "IOS-MGMT-015" for f in audit.evaluate(cfg(acls + ref), DOC)), want, acls + ref)
+        for ref in ("ntp access-group peer 10\n", "ntp access-group ipv4 serve-only 10 kod\n", "snmp-server group G v3 priv read V access 10\n"):
+            self.assertIn("IOS-MGMT-015", ids(ref), ref)
+            self.assertNotIn("IOS-MGMT-015", ids(num + ref), ref)
         for ref in ("snmp-server community x RO\n", "snmp-server community x\n", "snmp-server community x view V\n"):
             self.assertNotIn("IOS-MGMT-015", ids(ref), ref)
 
@@ -414,8 +421,23 @@ class ShowTech(unittest.TestCase):
         self.assertNotIn("IOS-CRED-005", got, "<removed> is not a shared password")
         self.assertNotIn("IOS-CRED-001", got)
         self.assertIn("IOS-CRED-002", got, "the type is still visible")
-        self.assertTrue(any("3 lines have secrets shown as <removed>" in w for w in rep["devices"][0]["warnings"]))
+        self.assertTrue(any("3 lines have a placeholder" in w for w in rep["devices"][0]["warnings"]))
         self.assertNotIn("\nno snmp-server community <removed>", audit.render_fixes(rep, DOC))
+
+
+class Placeholders(unittest.TestCase):
+    def test_cleaned_configs_do_not_share_a_password(self):
+        for s in ("*", "********", "xxxxxxxx", "XXXX", "REDACTED", "<redacted>", "<hidden>", "<removed>"):
+            for text in (f"username admin secret 5 {s}", f"username {s} password {s}", f"enable secret 9 {s}", f"snmp-server community {s} RO", f"password 7 {s}"):
+                with self.subTest(text):
+                    rep = audit.build_report([cfg(text + "\n", n, n) for n in ("A", "B")], DOC)
+                    self.assertFalse({"IOS-CRED-001", "IOS-CRED-005"} & {f["rule_id"] for f in rep["findings"]})
+                    self.assertTrue(any("placeholder" in w for w in rep["devices"][0]["warnings"]))
+
+    def test_real_values_still_compared(self):
+        for s in ("xxx", "a****", "Redacted1", "$1$abcd$efgh"):
+            self.assertIn("IOS-CRED-005", {f["rule_id"] for f in audit.build_report(
+                [cfg(f"enable secret 5 {s}\n", n, n) for n in ("A", "B")], DOC)["findings"]}, s)
 
 
 class Baseline(unittest.TestCase):
