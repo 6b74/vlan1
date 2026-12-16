@@ -26,7 +26,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
-VERSION = "0.5.1"
+VERSION = "0.6.0"
 SEVERITIES = ["CRITICAL", "HIGH", "MEDIUM", "LOW"]
 CONFIG_SUFFIXES = {".cfg", ".txt", ".conf", ".config", ".log"}
 
@@ -77,6 +77,11 @@ UNSUPPORTED = [
     ("IOS-XR", rx(r"^!! IOS XR|^RP/\d+/")),
     ("NX-OS", rx(r"^feature (?!set)\S+|^vdc \S+ id \d|^!Command: show running")),
     ("ASA/FTD", rx(r"^:? ?(ASA|NGFW|FTD) Version|^: Saved")),
+    ("Arista EOS", rx(r"^! device: .*EOS-|^transceiver qsfp default-mode ")),
+    ("NX-OS or Arista EOS", rx(r"^username .* role network-(admin|operator)\b")),
+    ("F5 BIG-IP", rx(r"^#TMSH-VERSION|^(ltm|sys|net|cm) \S.*\{$")),
+    ("Huawei or HPE Comware", rx(r"^(sysname|snmp-agent|user-interface) ")),
+    ("another platform", rx(r"^!RANCID-CONTENT-TYPE: (?!(cisco|ios|ios-xe)\s*$)\S")),
     ("JunOS", rx(r"^(system|interfaces) \{|^set (system|interfaces) ")),
 ]
 IOS_HINT = rx(
@@ -211,6 +216,9 @@ SECRET_PATTERNS = [(k, rx(p)) for k, p in [
     ("key", rf"^(?:tacacs-server|radius-server)\s(?:.*\s)?key\s+{_TV}$"),
     ("key", rf"^server-private\s.*\skey\s+{_TV}$"),
     ("key", rf"^(?:server-)?key\s+(?!chain\b|config-key\b|\d+$){_TV}$"),
+    # OSPFv3 IPsec keys. With encryption the line holds two, so everything from the first is one value.
+    ("key", rf"^(?:ipv6 ospf|ospfv3|area)\s.*\bipsec spi \d+ (?:esp null )?(?:md5|sha1)\s+{_TV}$"),
+    ("key", rf"^(?:ipv6 ospf|ospfv3|area)\s.*\bipsec spi \d+ esp (?!null\b)\S+(?: (?:128|192|256))?\s+{_TV}$"),
     ("key", rf"^client \S+ (?:vrf \S+ )?server-key\s+{_TV}$"),
     ("key", rf"^ip nhrp authentication\s+{_TV}$"),
     ("key", rf"^(?:standby|vrrp|glbp)\s(?:.*\s)?authentication\s+(?!md5\b|text\b){_TV}$"),

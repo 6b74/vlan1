@@ -16,6 +16,7 @@ Drop, paste or `load` a running-config or a `show tech-support`. Click a finding
 | Command | Does |
 |---|---|
 | `load`, `load baseline`, `load sample` | Bring in configs |
+| `load compromised` | A made-up router after an intrusion, compared with its clean config |
 | `sh fin`, `sh fin high`, `sh fin 3` | List, filter or open findings |
 | `no finding 3 approved by KT` | Mark reviewed, with a reason. Reopens itself if the evidence changes. |
 | `sh run` | The config with findings marked in place |
@@ -37,6 +38,7 @@ python3 audit.py samples/sample_router.cfg                  # one device
 python3 audit.py configs/ -f json -o out/audit.json         # folder, adds cross-device checks
 python3 audit.py configs/ --baseline baselines/             # what changed since known-good
 python3 audit.py samples/fleet --baseline samples/baseline  # demo of everything
+python3 audit.py samples/compromised --baseline samples/known-good  # one router, before and after an intrusion
 ```
 
 | Option | Does |
@@ -57,6 +59,7 @@ A `show tech-support` works too. Only its `show running-config` section is read,
 
 - **Misconfiguration**: wrong as written.
 - **Lead**: normal on some networks. Check it against what you expect. It is not a verdict.
+- **Change**: only shown with a baseline. Some tampering is valid syntax with a wrong value, such as a TACACS+ server moved to another address or one extra ACL line. No rule can judge that, so without a known-good copy it will not be reported. `samples/compromised` has five examples.
 
 ## Fix commands
 
@@ -82,7 +85,7 @@ Findings with nothing to see on the wire have no section. If the traffic matters
 - The static route check sees IPv4 connected and static routes only, not OSPF, EIGRP or BGP, and it needs the config of every router in the loop.
 - IOS hides many defaults, and they vary by release. Rules that depend on a hidden default are leads.
 - Types 5, 8 and 9 are hashes, so they are not checked against the default password list.
-- NX-OS, IOS-XR, ASA and JunOS are detected and refused, not half-audited.
+- NX-OS, IOS-XR, ASA, JunOS, Arista EOS, F5 and Huawei or HPE Comware are detected and refused, not half-audited.
 - Masking covers known secret syntax plus a general fallback. Secrets typed into descriptions are not caught, so handle reports as sensitive.
 - Interface templates (`source template`) are not expanded. The report warns when a config uses them.
 

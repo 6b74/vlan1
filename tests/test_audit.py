@@ -440,6 +440,54 @@ class Placeholders(unittest.TestCase):
                 [cfg(f"enable secret 5 {s}\n", n, n) for n in ("A", "B")], DOC)["findings"]}, s)
 
 
+class Intrusion(unittest.TestCase):
+    """A clean border router and the same one after a made-up intrusion. See samples/compromised."""
+    def setUp(self):
+        good, bad = (audit.parse(f"{d}.cfg", (ROOT / "samples" / d / "BORDER-RTR-07.cfg").read_bytes()) for d in ("known-good", "compromised"))
+        self.good = audit.build_report([good], DOC)
+        self.bad = audit.build_report([bad], DOC, [good])
+
+    def test_clean_router_has_no_misconfigs(self):
+        self.assertEqual([f["rule_id"] for f in self.good["findings"] if f["kind"] == "misconfig"], [])
+
+    def test_planted_changes_are_found(self):
+        self.assertEqual({f["rule_id"][4:] for f in self.bad["findings"] if f["new"]}, {
+            "MGMT-001", "MGMT-010", "MGMT-013", "LOG-003", "LOG-006", "LOG-007", "HUNT-002", "HUNT-003", "HUNT-004",
+            "HUNT-005", "HUNT-006", "HUNT-007", "HUNT-011"})
+
+    def test_changes_no_rule_can_judge_are_in_the_drift(self):
+        # Valid syntax with a wrong value. Only a known-good copy shows these.
+        hit = {f["line"] for f in self.bad["findings"]}
+        added = {d["text"]: d["line"] for d in self.bad["drift"] if d["change"] == "added"}
+        for text in ("address ipv4 203.0.113.49", "ip address 10.20.0.99 255.255.255.255", "5 permit 203.0.113.18",
+                     "5 permit tcp host 203.0.113.18 any", "ip route 10.20.0.49 255.255.255.255 Tunnel18"):
+            self.assertIn(text, added)
+            self.assertNotIn(added[text], hit)
+
+
+class PublicConfigs(unittest.TestCase):
+    """Problems found by running vlan1 over public config collections."""
+    def test_other_vendors_are_refused(self):
+        for text in ("! device: leaf1 (DCS-7050TX, EOS-4.20.1F)", "transceiver qsfp default-mode 4x10G", "username a role network-admin secret 5 x",
+                     "#TMSH-VERSION: 15.1", "ltm pool /Common/P {", "snmp-agent community read x", "!RANCID-CONTENT-TYPE: arista", "!RANCID-CONTENT-TYPE: cisco-nx"):
+            with self.subTest(text), self.assertRaisesRegex(audit.InputError, "only covers IOS"):
+                audit.parse("x", (text + "\n" + HEAD + TAIL).encode())
+        audit.parse("x", ("!RANCID-CONTENT-TYPE: cisco\n!\n" + HEAD + TAIL).encode())
+
+    def test_ospfv3_ipsec_keys_are_masked(self):
+        for text in ("ipv6 ospf authentication ipsec spi 256 sha1 KEYA", "ospfv3 authentication ipsec spi 256 md5 0 KEYA", "area 1 authentication ipsec spi 256 sha1 7 KEYA",
+                     "ospfv3 encryption ipsec spi 1001 esp null md5 0 KEYA", "ipv6 ospf encryption ipsec spi 1001 esp aes-cbc 128 0 KEYA sha1 0 KEYB",
+                     "ospfv3 1 ipv6 encryption ipsec spi 1001 esp 3des KEYA md5 KEYB", "area 0 virtual-link 1.1.1.1 encryption ipsec spi 300 esp null sha1 KEYA"):
+            self.assertNotIn("KEY", audit.redact(text), text)
+            self.assertIn("IOS-CRED-004", ids(f"interface Gi0/0\n {text}\n"), text)
+
+    def test_only_ethernet_ports_are_switch_ports(self):
+        for name in ("Dot11Radio0", "Serial0/0/0", "Wideband-Cable1/2/3:4", "Wlan-GigabitEthernet0", "BVI1", "Cellular0/1/0", "Virtual-Template1", "Tunnel1"):
+            self.assertNotIn("IOS-L2-006", ids(ACCESS + f"interface {name}\n description x\n"), name)
+        for name in ("GigabitEthernet1/0/2", "TenGigabitEthernet1/1/1", "TwentyFiveGigE1/0/1", "HundredGigE1/0/1", "FastEthernet0/2", "TwoGigabitEthernet1/0/3"):
+            self.assertIn("IOS-L2-006", ids(ACCESS + f"interface {name}\n description x\n"), name)
+
+
 class Baseline(unittest.TestCase):
     def test_drift_marks_new(self):
         old, new = cfg("ip http server\n"), cfg("ip http server\nip ssh port 2222 rotary 1\n")

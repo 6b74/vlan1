@@ -832,7 +832,7 @@
       "severity": "MEDIUM",
       "mitre": ["T1599"],
       "check_type": "child_missing",
-      "parent": "^interface (?!Vlan|Loopback|Tunnel|Null|BDI|Port-channel|AppGigabit|\\S+\\.\\d+$)\\S+",
+      "parent": "^interface (Fa|Gi|Te|Tw|Fi|Fo|Hu|Eth)[a-z]* ?\\d[\\d/]*$",
       "pattern": "^switchport mode ",
       "when": {
         "any": ["^switchport mode "]
