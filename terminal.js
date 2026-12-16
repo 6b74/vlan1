@@ -250,7 +250,7 @@ function findingRows(g, at) {
       rows.push(R("ev", h.hunt_for));
     }
     const ips = hunts[0].hunt_addresses;
-    rows.push(R("ev", dim("Device addresses (for $NETWORK_DEVICES): "), ips.length ? ips.join(", ") + " " : "no addresses in this config", ...(ips.length ? [act("copy addresses", `copy addresses ${g.device}`)] : [])));
+    rows.push(R("ev", dim(`Device addresses${findDevice(g.device) ? "" : ", all involved"} (for $NETWORK_DEVICES): `), ips.length ? ips.join(", ") + " " : "no addresses in this config", ...(ips.length ? [act("copy addresses", `copy addresses ${findDevice(g.device) ? g.device : g.n}`)] : [])));
     if (hunts.some(h => h.hunt_url)) rows.push(R("ev", dim("HUNT THIS on that row adds it to your case.")), line(""));
   }
   if (f.mitre.length) rows.push(line(bright("ATT&CK: "), ...f.mitre.flatMap((t, i) => [i ? ", " : "", { t, href: `https://attack.mitre.org/techniques/${t.replace(".", "/")}/` }])));
@@ -394,9 +394,10 @@ async function toClipboard(text, name, done) {
 }
 const copyAddresses = need(async ([name]) => {
   const c = name ? findDevice(name) : S.cfgs.length === 1 ? S.cfgs[0] : null;
-  if (!c) return [err(name ? `% No device named ${name}.` : "% Usage: copy addresses <device>")];
-  const ips = E.deviceAddresses(c);
-  return ips.length ? [await toClipboard(ips.join(", "), "vlan1-addresses.txt", `${plural(ips.length, "address")} copied. Paste into $NETWORK_DEVICES in TONK's environment panel.`.replace("addresss", "addresses"))] : [line(`${c.hostname} has no addresses in this config.`)];
+  const g = !c && /^\d+$/.test(name || "") && pickGroup(name);   // a finding number: every device it involves
+  if (!c && !g) return [err(name ? `% No device named ${name}.` : "% Usage: copy addresses <device or finding number>")];
+  const ips = c ? E.deviceAddresses(c) : [...new Set(g.hits.flatMap(h => h.hunt_addresses))];
+  return ips.length ? [await toClipboard(ips.join(", "), "vlan1-addresses.txt", `${plural(ips.length, "address")} copied. Paste into $NETWORK_DEVICES in TONK's environment panel.`.replace("addresss", "addresses"))] : [line(`${c ? c.hostname : `Finding ${g.n}`} has no device addresses to copy.`)];
 });
 // One finding's commands, every affected block. Only tier 1 is live, same as the full fix list.
 const copyFix = need(async ([n]) => {

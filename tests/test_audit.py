@@ -282,6 +282,21 @@ class Hunt(unittest.TestCase):
         self.assertIn("22122", f.hunt_for)
         self.assertIsNone(f.hunt_url)
 
+    def test_cross_device_findings_name_every_device_involved(self):
+        def r(n, secret, extra=""):
+            return cfg(f"interface Gi0/0\n ip address 10.{n}.0.1 255.255.255.0\n{extra}{secret}\n", f"r{n}.cfg", f"R{n}")
+
+        def fleet(rid, *cfgs):
+            return next(f for f in audit.build_report(list(cfgs), DOC)["findings"] if f["rule_id"] == rid)
+        login, other = "enable password Zx9-shared", r(3, "enable password Qq4-alone")
+        f = fleet("IOS-CRED-005", r(1, login), r(2, login), other)
+        self.assertIn("T1021.004", f["hunt_url"])
+        self.assertEqual(f["hunt_addresses"], ["10.1.0.1", "10.2.0.1"], "R3 is not involved")
+        comm = "snmp-server community Zx9-shared RO"
+        self.assertEqual(fleet("IOS-CRED-005", r(1, comm), r(2, comm))["hunt_row"], "SNMP Config Walk")
+        dup = "interface Vlan5\n ip address 10.5.0.1 255.255.255.0\n"
+        self.assertIn("ARP for 10.5.0.1", fleet("IOS-NET-001", r(1, login, dup), r(2, login, dup))["hunt_for"])
+
     def test_hunt_text_never_carries_the_secret(self):
         for f in audit.evaluate(cfg("snmp-server community public RW\nusername bob password cisco\n"), DOC):
             for word in ("public", "cisco"):

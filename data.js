@@ -205,6 +205,13 @@ window.VLAN1_DATA = {
       "precheck": "show running-config | section ^line",
       "risk_note": "Locks the line unless AAA or 'login local' already works on it."
      }
+    ],
+    "hunt": [
+     {
+      "url": "https://tonk.6b74.dev/net/collection.html#T1602.002_1",
+      "row": "Config File Transfer",
+      "look": "Config files leaving this device over TFTP or SCP. A hit means these passwords are out, so change them."
+     }
     ]
    },
    {
@@ -277,6 +284,13 @@ window.VLAN1_DATA = {
       "precheck": "show running-config | section ^line",
       "risk_note": "Locks the line unless AAA or 'login local' already works on it."
      }
+    ],
+    "hunt": [
+     {
+      "url": "https://tonk.6b74.dev/net/collection.html#T1602.002_1",
+      "row": "Config File Transfer",
+      "look": "Config files leaving this device over TFTP or SCP. A hit means these hashes can be cracked offline, so change them."
+     }
     ]
    },
    {
@@ -308,6 +322,13 @@ window.VLAN1_DATA = {
        "password encryption aes"
       ]
      }
+    ],
+    "hunt": [
+     {
+      "url": "https://tonk.6b74.dev/net/collection.html#T1602.002_1",
+      "row": "Config File Transfer",
+      "look": "Config files leaving this device over TFTP or SCP. A hit means these keys are out, so change them on both ends."
+     }
     ]
    },
    {
@@ -321,7 +342,21 @@ window.VLAN1_DATA = {
     ],
     "check_type": "secret_reuse",
     "remediation": "One recovered config opens every device listed. Use central AAA and unique local fallback accounts.",
-    "fix_tier": "investigate"
+    "fix_tier": "investigate",
+    "hunt": [
+     {
+      "match_detail": "\\(login\\)",
+      "url": "https://tonk.6b74.dev/net/lateral.html#T1021.004",
+      "row": "Device SSH from Loopback (ACL Bypass)",
+      "look": "SSH between these devices. One stolen login works on all of them. The NET row only covers port 22."
+     },
+     {
+      "match_detail": "\\(community\\)",
+      "url": "https://tonk.6b74.dev/net/collection.html#T1602.002",
+      "row": "SNMP Config Walk",
+      "look": "One SNMP source reaching several of these devices that is not one of your pollers."
+     }
+    ]
    },
    {
     "rule_id": "IOS-CRED-006",
@@ -481,6 +516,13 @@ window.VLAN1_DATA = {
        "{block}",
        " access-class <MGMT-ACL> in"
       ]
+     }
+    ],
+    "hunt": [
+     {
+      "url": "https://tonk.6b74.dev/net/lateral.html#T1021.004",
+      "row": "Device SSH from Loopback (ACL Bypass)",
+      "look": "SSH to this device from other network devices, above all from a loopback address. The NET row only covers device to device on port 22, not SSH from ordinary hosts."
      }
     ]
    },
@@ -983,6 +1025,13 @@ window.VLAN1_DATA = {
        " spanning-tree bpduguard enable"
       ]
      }
+    ],
+    "hunt": [
+     {
+      "url": "https://tonk.6b74.dev/net/initial_access.html#T1200_5",
+      "row": "LLDP / CDP",
+      "look": "An LLDP speaker behind this device that is not in your switch inventory. The NET queries do not cover CDP, so a clean result is weak evidence."
+     }
     ]
    },
    {
@@ -1454,7 +1503,15 @@ window.VLAN1_DATA = {
     "mitre": [],
     "check_type": "duplicate_ip",
     "remediation": "Expected for anycast gateways and anycast RPs. Anywhere else one of them is wrong, or is impersonating the other. Compare with 'show ip arp'.",
-    "fix_tier": "investigate"
+    "fix_tier": "investigate",
+    "hunt": [
+     {
+      "match": "^(\\S+)",
+      "url": "https://tonk.6b74.dev/net/credential.html#T1557.002",
+      "row": "ARP Poisoning",
+      "look": "More than one MAC answering ARP for {1}, or duplicate address messages in the switch logs."
+     }
+    ]
    },
    {
     "rule_id": "IOS-NET-002",

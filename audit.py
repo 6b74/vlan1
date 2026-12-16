@@ -347,14 +347,14 @@ def load_rules(path: Path) -> dict[str, Any]:
                 errors.append(f"{rid}: a safe fix cannot carry a precheck, a risk_note or a <PLACEHOLDER>")
             pats += [fix["match"]] if "match" in fix else []
         for h in r.get("hunt", []):
-            if h.keys() - {"match", "url", "row", "look", "peer", "skip_child"} or not h.get("look"):
-                errors.append(f"{rid}: hunt needs look, and only takes match, url, row, peer and skip_child besides")
+            if h.keys() - {"match", "match_detail", "url", "row", "look", "peer", "skip_child"} or not h.get("look"):
+                errors.append(f"{rid}: hunt needs look, and only takes match, match_detail, url, row, peer and skip_child besides")
             if bool(h.get("url")) != bool(h.get("row")) or not re.fullmatch(
                     r"https://tonk\.6b74\.dev/net/\w+\.html#T\d{4}(\.\d{3})?(_\d+)?", h.get("url", "https://tonk.6b74.dev/net/x.html#T0000")):
                 errors.append(f"{rid}: hunt url must be a TONK NET technique link, given together with row")
             if "{0}" in h.get("look", ""):
                 errors.append(f"{rid}: hunt look cannot quote the whole line, which may hold a secret")
-            pats += [h[k] for k in ("match", "peer", "skip_child") if k in h]
+            pats += [h[k] for k in ("match", "match_detail", "peer", "skip_child") if k in h]
         for p in pats:
             if p.startswith(r"^\s"):
                 errors.append(f"{rid}: {p!r} expects leading whitespace, but text is matched already stripped")
@@ -393,17 +393,17 @@ def device_addresses(cfg: Config) -> list[str]:
     return list(dict.fromkeys(m[1] for m in found if m))
 
 
-def add_hunt(f: Finding, rule: dict[str, Any], cfg: Config, ln: Optional[Line]) -> None:
+def add_hunt(f: Finding, rule: dict[str, Any], cfgs: list[Config], ln: Optional[Line]) -> None:
     """Where to look on the wire. A config shows what was possible, traffic shows whether anyone did it."""
     for h in rule.get("hunt", []):
         m = re.search(h.get("match", "^"), f.evidence, re.I)
-        if not m or (ln and "skip_child" in h and ln.has(h["skip_child"])):
+        if not m or not re.search(h.get("match_detail", ""), f.detail or "") or (ln and "skip_child" in h and ln.has(h["skip_child"])):
             continue
         peer = next((p[1] for c in (descendants(ln) if ln and "peer" in h else ()) if (p := re.search(h["peer"], c.text, re.I))), None)
         vals = {"peer": peer or "a peer this config does not name", **{str(n): m[n] or "" for n in range(1, m.re.groups + 1)}}
         f.hunt_url, f.hunt_row = h.get("url"), h.get("row")
         f.hunt_for = re.sub(r"\{(\w+)\}", lambda k: vals[k[1]], h["look"])
-        f.hunt_addresses = device_addresses(cfg)
+        f.hunt_addresses = list(dict.fromkeys(a for c in cfgs for a in device_addresses(c)))
         return
 
 
@@ -414,7 +414,7 @@ def evaluate(cfg: Config, doc: dict[str, Any]) -> list[Finding]:
 
     def add(rule: dict[str, Any], ln: Optional[Line], detail: Optional[str] = None) -> None:
         out.append(make_finding(rule, cfg.hostname, cfg.file, ln, detail))
-        add_hunt(out[-1], rule, cfg, ln)
+        add_hunt(out[-1], rule, [cfg], ln)
 
     for rule in doc["rules"]:
         check = rule["check_type"]
@@ -900,7 +900,10 @@ def build_report(cfgs: list[Config], doc: dict[str, Any], base: Optional[list[Co
 
     for rule in doc["rules"]:
         if len(cfgs) > 1 and rule["check_type"] in FLEET_CHECKS:
-            findings += FLEET_CHECKS[rule["check_type"]](cfgs, rule)
+            for f in FLEET_CHECKS[rule["check_type"]](cfgs, rule):
+                named = set(re.findall(r"(\S+?):\d+\b", f"{f.evidence} {f.detail or ''}"))   # HOST:line
+                add_hunt(f, rule, [c for c in cfgs if c.hostname in named], None)
+                findings.append(f)
 
     findings.sort(key=lambda f: (SEVERITIES.index(f.severity), f.device, f.rule_id, f.line or 0))
     rows = [asdict(f) for f in findings]

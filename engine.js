@@ -184,21 +184,21 @@ function deviceAddresses(cfg) {
   return [...out];
 }
 // Where to look on the wire. A config shows what was possible, traffic shows whether anyone did it.
-function addHunt(f, rule, cfg, ln) {
+function addHunt(f, rule, cfgs, ln) {
   for (const h of rule.hunt || []) {
     const m = rx(h.match || "^").exec(f.evidence);
-    if (!m || (ln && h.skip_child && ln.has(h.skip_child))) continue;
+    if (!m || !new RegExp(h.match_detail || "").test(f.detail || "") || (ln && h.skip_child && ln.has(h.skip_child))) continue;
     let peer = null;
     if (ln && h.peer) for (const c of descendants(ln)) { const p = rx(h.peer).exec(c.text); if (p) { peer = p[1]; break; } }
     f.hunt_url = h.url || null; f.hunt_row = h.row || null;
     f.hunt_for = h.look.replace(/\{(\w+)\}/g, (_, k) => k === "peer" ? peer || "a peer this config does not name" : m[+k] || "");
-    f.hunt_addresses = deviceAddresses(cfg);
+    f.hunt_addresses = [...new Set(cfgs.flatMap(deviceAddresses))];
     return;
   }
 }
 function evaluate(cfg, doc) {
   const out = [], found = secrets(cfg), known = new Set(doc.known_values.map(v => v.toLowerCase()));
-  const add = (rule, ln, detail) => { const f = finding(rule, cfg.hostname, cfg.file, ln, detail); addHunt(f, rule, cfg, ln); out.push(f); };
+  const add = (rule, ln, detail) => { const f = finding(rule, cfg.hostname, cfg.file, ln, detail); addHunt(f, rule, [cfg], ln); out.push(f); };
   for (const rule of doc.rules) {
     const check = rule.check_type;
     if (check === "line") {
@@ -472,7 +472,11 @@ function buildReport(cfgs, doc, base, errors, rulesFile, showSecrets) {
     if (names.filter(n => n === c.hostname).length > 1) c.warnings.push("hostname appears in more than one file; cross-device results may be wrong");
   }
   if (cfgs.length > 1) for (const rule of doc.rules)
-    if (FLEET_CHECKS[rule.check_type]) findings.push(...FLEET_CHECKS[rule.check_type](cfgs, rule));
+    if (FLEET_CHECKS[rule.check_type]) for (const f of FLEET_CHECKS[rule.check_type](cfgs, rule)) {
+      const named = new Set([...`${f.evidence} ${f.detail || ""}`.matchAll(/(\S+?):\d+\b/g)].map(m => m[1]));   // HOST:line
+      addHunt(f, rule, cfgs.filter(c => named.has(c.hostname)), null);
+      findings.push(f);
+    }
   findings.sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity)
     || cmp(a.device, b.device) || cmp(a.rule_id, b.rule_id) || (a.line || 0) - (b.line || 0));
   if (showSecrets) for (const f of findings) f.decoded = decoded(f.evidence);
