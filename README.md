@@ -11,7 +11,7 @@ There are two ways in, with the same rules and the same answers:
 
 ## Terminal
 
-Drop, paste or `load` a config. Click a finding and it opens beside the list with its fix and the config around it. Everything blue is clickable, and every click has a command. Commands can be shortened the IOS way, `?` helps, Tab completes, Esc closes a finding.
+Drop, paste or `load` a running-config or a `show tech-support`. Click a finding and it opens beside the list with its fix and the config around it. Everything blue is clickable, and every click has a command. Commands can be shortened the IOS way, `?` helps, Tab completes, Esc closes a finding. Esc again moves between the prompt and the list, where arrows or `j` and `k` walk the rows and Enter opens one.
 
 | Command | Does |
 |---|---|
@@ -51,6 +51,8 @@ Exit codes: 0 finished, 1 `--fail-on` was hit, 2 something could not be audited.
 
 Capture with `terminal length 0`, then `show running-config`, through to the `end` line.
 
+A `show tech-support` works too. Only its `show running-config` section is read, and line numbers match the file. By default the device replaces secrets with `<removed>`, so default, guessable and reused passwords cannot be checked, and the report says so. `show tech-support password` keeps them in, which makes that file as sensitive as the config.
+
 ## Reading the results
 
 - **Misconfiguration**: wrong as written.
@@ -74,15 +76,14 @@ Findings with nothing to see on the wire have no section. If the traffic matters
 
 ## Limits
 
-- Trunks are paired only when each end's description names the other's hostname, and only one port on each side does. Other trunks are not compared.
-
+- Trunks are paired only when each end's description names the other's hostname. Parallel links are matched by the port the description names, then by identical VLAN settings. Any that are still unclear are listed as a warning, not guessed.
+- From a `show tech-support`, only the running-config is used. State such as `show spanning-tree` or the log buffer is not read.
 - A config shows intent, not state. Loop findings are risks, not proof of a live loop. Confirm with `show spanning-tree` and `show ip route`.
 - The static route check sees IPv4 connected and static routes only, not OSPF, EIGRP or BGP, and it needs the config of every router in the loop.
 - IOS hides many defaults, and they vary by release. Rules that depend on a hidden default are leads.
 - Types 5, 8 and 9 are hashes, so they are not checked against the default password list.
 - NX-OS, IOS-XR, ASA and JunOS are detected and refused, not half-audited.
 - Masking covers known secret syntax plus a general fallback. Secrets typed into descriptions are not caught, so handle reports as sensitive.
-
 - Interface templates (`source template`) are not expanded. The report warns when a config uses them.
 
 ## Adding a rule

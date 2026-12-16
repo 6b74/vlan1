@@ -216,6 +216,19 @@ class Fleet(unittest.TestCase):
         self.assertIn("native", self.fleet_ids(a, trunk("R1", "10,20-22") + " switchport trunk native vlan 9\n")["IOS-NET-003"]["detail"])
         self.assertEqual(self.fleet_ids(a, trunk("R1", "5") + trunk("R1", "6", 2)), {}, "two candidates: do not guess")
 
+    def test_parallel_trunks(self):
+        def trunk(port, text, vlans):
+            return f"interface GigabitEthernet1/0/{port}\n description {text}\n switchport mode trunk\n switchport trunk allowed vlan {vlans}\n"
+        a = trunk(1, "to R2", 10) + trunk(2, "to R2", 20)
+        self.assertEqual(self.fleet_ids(a, trunk(1, "to R1", 20) + trunk(2, "to R1", 10)), {}, "same order would call this two mismatches")
+        got = self.fleet_ids(a, trunk(1, "to R1", 20) + trunk(2, "to R1", 99))["IOS-NET-003"]
+        self.assertIn("GigabitEthernet1/0/1 to R2", got["evidence"])
+        self.assertEqual(got["detail"], "only R1 allows 10; only R2 allows 99")
+        got = self.fleet_ids(a, trunk(1, "to R1 Gi1/0/2", 30) + trunk(2, "to R1 Gi1/0/1", 10))["IOS-NET-003"]
+        self.assertEqual(got["detail"], "only R1 allows 20; only R2 allows 30", "the named port wins")
+        warn = [w for d in audit.build_report([cfg(a, "r1.cfg", "R1"), cfg(trunk(1, "to R1", 5) + trunk(2, "to R1", 6), "r2.cfg", "R2")], DOC)["devices"] for w in d["warnings"]]
+        self.assertEqual(len([w for w in warn if "2 trunks between R1 and R2 could not be matched" in w]), 1)
+
 
 class Fixes(unittest.TestCase):
     def fixes(self, body, show=False):
@@ -366,6 +379,43 @@ class Regressions(unittest.TestCase):
         self.assertIn("no remote syslog", text(user))
         self.assertIn("too low", text(user + host + "logging trap critical\n"))
         self.assertTrue(text(user + host).endswith("changed."))
+
+
+class ShowTech(unittest.TestCase):
+    @staticmethod
+    def wrap(config, after="------------------ show stacks ------------------\n\nip http server\nend\n"):
+        return ("SW1#show tech-support\n\n------------------ show version ------------------\n\nCisco IOS Software\nusername fake privilege 15\n"
+                "------------------ show running-config ------------------\n\nBuilding configuration...\n\n" + config + "\n" + after)
+
+    def test_only_the_running_config_is_read(self):
+        plain = HEAD + "enable secret 9 $9$x\n" + TAIL
+        a, b = audit.parse("a", plain.encode()), audit.parse("b", self.wrap(plain).encode())
+        self.assertEqual([ln.text for ln in a.lines], [ln.text for ln in b.lines])
+        self.assertEqual(self.wrap(plain).split("\n")[b.lines[0].num - 1], a.lines[0].text, "line numbers are the file's own")
+
+    def test_a_truncated_config_stops_at_the_next_section(self):
+        c = audit.parse("b", self.wrap(HEAD).encode())
+        self.assertNotIn("ip http server", [ln.text for ln in c.lines])
+        self.assertTrue(any("truncated" in w for w in c.warnings))
+
+    def test_a_banner_cannot_end_the_config_early(self):
+        c = audit.parse("b", self.wrap(HEAD + "banner motd #\n------------------ show stacks ------------------\n#\nip http server\n" + TAIL).encode())
+        self.assertIn("ip http server", [ln.text for ln in c.lines])
+
+    def test_no_running_config(self):
+        head = "------------------ show {} ------------------\n\nx\n"
+        with self.assertRaisesRegex(audit.InputError, "no 'show running-config' section"):
+            audit.parse("b", (head.format("clock") + head.format("version") + "hostname x\nvlan 1\n").encode())
+
+    def test_removed_secrets_are_not_compared_or_guessed(self):
+        body = "username bob privilege 1 password 7 <removed>\nsnmp-server community <removed> RO\nenable password <removed>\n"
+        rep = audit.build_report([audit.parse(n, f"hostname {n}\n{body}vlan 5\nend\n".encode()) for n in ("A", "B")], DOC)
+        got = {f["rule_id"] for f in rep["findings"]}
+        self.assertNotIn("IOS-CRED-005", got, "<removed> is not a shared password")
+        self.assertNotIn("IOS-CRED-001", got)
+        self.assertIn("IOS-CRED-002", got, "the type is still visible")
+        self.assertTrue(any("3 lines have secrets shown as <removed>" in w for w in rep["devices"][0]["warnings"]))
+        self.assertNotIn("\nno snmp-server community <removed>", audit.render_fixes(rep, DOC))
 
 
 class Baseline(unittest.TestCase):

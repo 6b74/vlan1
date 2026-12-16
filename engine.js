@@ -3,7 +3,7 @@
 (function (root) {
 "use strict";
 
-const VERSION = "0.4.0";
+const VERSION = "0.5.0";
 const SEVERITIES = ["CRITICAL", "HIGH", "MEDIUM", "LOW"];
 class InputError extends Error {}
 const cache = new Map();
@@ -24,6 +24,8 @@ const UNSUPPORTED = [
   ["JunOS", /^(system|interfaces) \{|^set (system|interfaces) /i],
 ];
 const IOS_HINT = /^(hostname|interface|line (con|vty|aux)|ip (route|http|ssh|access-list)|router|snmp-server|enable (secret|password)|username|service|aaa|vlan|spanning-tree|logging|access-list) ?/i;
+const SECTION = /^-{5,} show (.+?) -{5,}$/i;   // how show tech titles each command
+const REMOVED = "<removed>";   // what show tech prints in place of a secret
 const NOISE = /^(Building configuration|Current configuration|Using \d+ out of|ntp clock-period)/i;
 const BANNER = /^banner (?:motd|login|exec|incoming|prompt-timeout|slip-ppp)\s+(\^C|\S)(.*)$/i;
 
@@ -54,11 +56,17 @@ function parse(file, bytes, sha256) {
   text = text.replace(/[ \t]*-+ ?More ?-+[ \t]*(?:\x08+[ \t]*\x08*)?/g, "");
   text = text.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
   const src = text.split("\n");
+  // A show tech is many commands in one file. Read only its running-config, and keep the file's line numbers.
+  const heads = src.flatMap((s, n) => { const m = SECTION.exec(s.trim()); return m ? [[n, m[1].toLowerCase()]] : []; });
+  const start = (heads.find(([, cmd]) => cmd === "running-config") || [-1])[0] + 1;
+  if (heads.length > 1 && !start) throw new InputError("a show tech with no 'show running-config' section, so there is no config to read");
+  let stop = start ? src.findIndex((s, n) => n >= start && s.trimEnd() === "end") : -1;
+  if (stop < 0) stop = src.length;
   for (const [platform, p] of UNSUPPORTED)
-    if (src.some(s => p.test(s))) throw new InputError(`looks like ${platform}; this ruleset only covers IOS and IOS-XE`);
+    if (src.slice(start, stop).some(s => p.test(s))) throw new InputError(`looks like ${platform}; this ruleset only covers IOS and IOS-XE`);
 
   const lines = [], stack = [];
-  let change = null, nvram = null, ended = false, i = 0;
+  let change = null, nvram = null, ended = false, i = start, last = src.length - (src[src.length - 1] === "" ? 1 : 0);
   while (i < src.length) {
     const num = i + 1, raw = expandTabs(src[i]).trimEnd();
     i++;
@@ -69,7 +77,8 @@ function parse(file, bytes, sha256) {
       if (m) { if (m[1].startsWith("Last")) change = m[2]; else nvram = m[2]; }
       continue;
     }
-    if (raw === "end") { ended = true; break; }
+    if (start && SECTION.test(stripped)) { last = num - 1; break; }
+    if (raw === "end") { ended = true; if (start) last = num; break; }
     const b = BANNER.exec(stripped);
     if (b) {   // banner bodies are free text, never config
       const delim = b[1];
@@ -92,9 +101,11 @@ function parse(file, bytes, sha256) {
     throw new InputError("indentation is gone, so interface and line blocks cannot be read; re-export it");
   if (!ended) warnings.push("no 'end' line, capture may be truncated; treat 'missing' findings with care");
   if (lines.some(l => l.text.startsWith("source template "))) warnings.push("interface templates are in use and are not expanded; check ports that use one by hand");
+  const gone = lines.filter(l => l.text.includes(REMOVED)).length;
+  if (gone) warnings.push(`${gone} line${gone > 1 ? "s have" : " has"} secrets shown as ${REMOVED}, as show tech does by default; default, guessable and reused passwords were not checked there`);
   const h = lines.find(l => /^hostname \S/.test(l.text));
   const stem = file.split("/").pop().replace(/(.)\.[^.]*$/, "$1");
-  return { file, sha256: sha256 || null, hostname: h ? h.text.split(/\s+/)[1] : stem, lines, src, warnings,
+  return { file, sha256: sha256 || null, hostname: h ? h.text.split(/\s+/)[1] : stem, lines, src, first: start + 1, last, warnings,
            last_change: change, nvram_saved: nvram, top: lines.filter(l => !l.parent) };
 }
 
@@ -133,7 +144,7 @@ function decodeType7(v) {
   const seed = +v.slice(0, 2);
   let out = "";
   for (let n = 0; 2 + n * 2 < v.length; n++)
-    out += String.fromCharCode(parseInt(v.substr(2 + n * 2, 2), 16) ^ XLAT.charCodeAt((seed + n) % XLAT.length));
+    out += String.fromCharCode(parseInt(v.slice(2 + n * 2, 4 + n * 2), 16) ^ XLAT.charCodeAt((seed + n) % XLAT.length));
   return out;
 }
 function matchSecret(text) {
@@ -149,9 +160,10 @@ function secrets(cfg) {
   }
   return out;
 }
-const plaintext = s => s.type === "0" ? s.value : s.type === "7" ? decodeType7(s.value) : null;
+const plaintext = s => s.value === REMOVED ? null : s.type === "0" ? s.value : s.type === "7" ? decodeType7(s.value) : null;
 function redact(text) {
   const hit = matchSecret(text);
+  if (hit && hit[1].groups.v === REMOVED) return text;
   if (hit) { const [a, b] = hit[1].indices.groups.v; return text.slice(0, a) + "<redacted>" + text.slice(b); }
   return text.replace(FALLBACK, "$1<redacted>").replace(URL_CREDS, "$1<redacted>@");
 }
@@ -257,7 +269,7 @@ function evaluate(cfg, doc) {
 // ---- cross-device ----------------------------------------------------------
 function secretReuse(cfgs, rule) {
   const seen = new Map();
-  for (const c of cfgs) for (const s of secrets(c)) {
+  for (const c of cfgs) for (const s of secrets(c)) if (s.value !== REMOVED) {
     const k = plaintext(s) || `${s.type}:${s.value}`;
     if (!seen.has(k)) seen.set(k, []);
     seen.get(k).push([c, s]);
@@ -422,9 +434,17 @@ function vlanText(ids) {
   for (const v of [...ids].sort((a, b) => a - b)) { const l = runs[runs.length - 1]; if (l && v === l[1] + 1) l[1] = v; else runs.push([v, v]); }
   return runs.map(([a, b]) => a === b ? `${a}` : `${a}-${b}`).join(",");
 }
-function trunkPairs(cfgs) {   // trunks whose descriptions name each other, one port per side
+function namesPort(a, b) {   // does a's description name b's port? Gi1/0/1 and GigabitEthernet1/0/1 are the same port
+  const port = /^interface ([a-z]{2})[a-z-]* ?([0-9/]+)$/.exec(b.text.toLowerCase());
+  return !!port && a.children.some(c => c.text.startsWith("description ")
+    && [...c.text.slice(12).toLowerCase().matchAll(/(?<![a-z0-9])([a-z]{2})[a-z-]* ?([0-9]+(?:\/[0-9]+)*)/g)].some(m => m[1] === port[1] && m[2] === port[2]));
+}
+// Trunks whose descriptions name each other, and the ones that cannot be matched port to port. Parallel links are
+// matched by the port named, then identical VLAN settings, then being the only ones left. Never by port order:
+// cabling does not follow it, and a wrong pair is a false finding.
+function trunkPairs(cfgs) {
   const names = new Map(), hosts = new Set(cfgs.map(c => c.hostname.toLowerCase()));
-  if (hosts.size !== cfgs.length) return [];
+  if (hosts.size !== cfgs.length) return { pairs: [], loose: [] };
   for (const cfg of cfgs) for (const ln of cfg.top) {
     if (!ln.text.startsWith("interface ") || ln.has("^shutdown$") || ln.has("^channel-group ") || !ln.has("^switchport mode trunk$")) continue;
     const words = new Set(), me = cfg.hostname.toLowerCase();
@@ -436,10 +456,23 @@ function trunkPairs(cfgs) {   // trunks whose descriptions name each other, one 
       names.get(k).ends.push([cfg, ln]);
     }
   }
-  return [...names.values()].sort((x, y) => cmp(x.a, y.a) || cmp(x.b, y.b)).flatMap(({ a, b, ends }) => {
+  const tests = [(x, y) => namesPort(x[1], y[1]) && namesPort(y[1], x[1]), (x, y) => namesPort(x[1], y[1]) || namesPort(y[1], x[1]), (x, y) => !trunkDiff(...x, ...y)];
+  const pairs = [], loose = [];
+  for (const { a, b, ends } of [...names.values()].sort((x, y) => cmp(x.a, y.a) || cmp(x.b, y.b))) {
     const back = names.get(JSON.stringify([b, a]));
-    return a < b && ends.length === 1 && back && back.ends.length === 1 ? [[...ends[0], ...back.ends[0]]] : [];
-  });
+    if (a > b || !back) continue;
+    let left = ends.slice();
+    const right = back.ends.slice(), got = [];
+    for (const same of tests) left = left.filter(x => {
+      const i = right.findIndex(y => same(x, y));
+      if (i >= 0) got.push([...x, ...right.splice(i, 1)[0]]);
+      return i < 0;
+    });
+    if (left.length === 1 && right.length === 1) got.push([...left.pop(), ...right.pop()]);
+    pairs.push(...got.sort((x, y) => x[1].num - y[1].num));
+    if (left.length || right.length) loose.push({ ca: ends[0][0], cb: back.ends[0][0], left, right });
+  }
+  return { pairs, loose };
 }
 function trunkDiff(ca, la, cb, lb) {
   const a = vlanSet(la), b = vlanSet(lb);
@@ -448,16 +481,25 @@ function trunkDiff(ca, la, cb, lb) {
   if (native(la) !== native(lb)) diff.push(`native VLAN ${native(la)} on ${ca.hostname}, ${native(lb)} on ${cb.hostname}`);
   return diff.join("; ");
 }
-const trunkMismatches = (cfgs, rule) => trunkPairs(cfgs).map(p => [trunkDiff(...p), p]).filter(([d]) => d)
-  .map(([d, [ca, la, cb, lb]]) => fleet(rule, d, `${ca.hostname}:${la.num} ${after1(la.text)} to ${cb.hostname}:${lb.num} ${after1(lb.text)}`));
+function trunkMismatches(cfgs, rule) {
+  const { pairs, loose } = trunkPairs(cfgs);
+  for (const { ca, cb, left, right } of loose) {
+    const n = Math.max(left.length, right.length);
+    ca.warnings.push(`${n} trunk${n > 1 ? "s" : ""} between ${ca.hostname} and ${cb.hostname} could not be matched port to port, so VLANs were not compared; name the far port in each description`);
+  }
+  return pairs.map(p => [trunkDiff(...p), p]).filter(([d]) => d)
+    .map(([d, [ca, la, cb, lb]]) => fleet(rule, d, `${ca.hostname}:${la.num} ${after1(la.text)} to ${cb.hostname}:${lb.num} ${after1(lb.text)}`));
+}
 
 const FLEET_CHECKS = { secret_reuse: secretReuse, static_route_loop: staticRouteLoops, duplicate_ip: duplicateIps,
   subnet_overlap: subnetOverlaps, trunk_mismatch: trunkMismatches };
 
 // Links the configs imply: shared subnets, and trunks that name each other. Browser only, used by show topology.
 function topology(cfgs) {
-  const links = trunkPairs(cfgs).map(([ca, la, cb, lb]) =>
+  const { pairs, loose } = trunkPairs(cfgs), ports = (c, ends) => [c.hostname, ends.map(([, ln]) => after1(ln.text)).join(", ") || "(no port left)"];
+  const links = pairs.map(([ca, la, cb, lb]) =>
     ({ ends: [[ca.hostname, after1(la.text)], [cb.hostname, after1(lb.text)]], via: "trunk", issue: trunkDiff(ca, la, cb, lb) ? "VLAN mismatch" : "" }));
+  for (const { ca, cb, left, right } of loose) links.push({ ends: [ports(ca, left), ports(cb, right)], via: "trunks", issue: "name the far port in each description" });
   for (const u of group(addresses(cfgs).filter(a => a.net.len < 32), a => `${a.vrf}|${a.net.lo}|${a.net.len}`).filter(u => hostCount(u) > 1))
     links.push({ ends: u.map(a => [a.cfg.hostname, a.intf]), via: netStr(u[0].net) + inVrf(u[0].vrf), issue: new Set(u.map(a => a.ip)).size < u.length ? "duplicate IP" : "" });
   return links;
@@ -488,6 +530,8 @@ function buildReport(cfgs, doc, base, errors, rulesFile, showSecrets) {
       if (!old) c.warnings.push("no baseline for this hostname, drift not checked");
       else {
         if (old.hostname !== c.hostname) c.warnings.push(`baseline hostname is ${old.hostname}, compared anyway`);
+        const gone = x => x.lines.some(l => l.text.includes(REMOVED));
+        if (gone(c) !== gone(old)) c.warnings.push(`only one of this config and its baseline has secrets shown as ${REMOVED}, so those lines show as changed`);
         const id = f => JSON.stringify([f.rule_id, f.parent, f.evidence]), before = new Set(evaluate(old, doc).map(id));
         for (const f of mine) f.new = !before.has(id(f));
         changes.push(...drift(old, c));
@@ -522,7 +566,9 @@ function fixLines(f, rule) {   // {text, tier, check, risk}, or null when the an
     if (!m) continue;
     const text = fix.lines.map(l => l.replace(/\{(\w+)\}/g, (_, k) => k === "block" ? f.parent || f.evidence : m[+k] || "")).join("\n");
     const check = fix.precheck || rule.precheck || "", risk = fix.risk_note || rule.risk_note || "";
-    return { text, tier: rule.fix_tier, check, risk: (text.includes("<redacted>") ? "Secrets are masked, so unmask them to fill this in. " : "") + risk };
+    const masked = text.includes("<redacted>"), removed = text.includes(REMOVED);
+    return { text, tier: rule.fix_tier, check, ready: rule.fix_tier === "safe" && !masked && !removed,
+      risk: (removed ? "This capture has its secrets removed, so fill this in from the device. " : "") + (masked ? "Secrets are masked, so unmask them to fill this in. " : "") + risk };
   }
   return null;
 }
@@ -533,7 +579,7 @@ function renderFixes(rep, doc) {
     for (const f of rep.findings.filter(f => f.device === device)) {
       const fix = fixLines(f, rules.get(f.rule_id));
       if (!fix) look.push(`! [${f.severity}] ${f.title} (${f.line ? `line ${f.line}, ` : ""}${f.rule_id})`);
-      else if (fix.tier === "safe" && !fix.text.includes("<redacted>")) safe.add(fix.text);
+      else if (fix.ready) safe.add(fix.text);
       else if (!done.has(fix.text)) {
         done.add(fix.text);
         const k = JSON.stringify([f.rule_id, fix.check, fix.risk]);

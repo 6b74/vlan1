@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / "tests"), str(ROOT / "tools")]
 import audit  # noqa: E402
-from test_audit import DOC, FIRES, HEAD, TAIL  # noqa: E402
+from test_audit import DOC, FIRES, HEAD, TAIL, ShowTech  # noqa: E402
 
 
 def python_report(files, base, show):
@@ -46,10 +46,10 @@ def fuzz(seed):
         for k in range(3):
             vrf = r.choice(["", "", " vrf forwarding RED\n"])
             body.append(f"interface Vlan{k}\n{vrf} ip address 10.0.{k}.{r.choice([n, n, n, 1])} 255.255.{r.choice(['255.0', '255.0', '255.128', '0.0'])}\n")
-        for peer in r.sample(range(1, 5), 2):
+        for k, peer in enumerate(r.choices(range(1, 5), k=r.randint(2, 5))):
             vlans = r.choice(["", " switchport trunk allowed vlan 10,20-30\n switchport trunk allowed vlan add 99\n",
                               " switchport trunk allowed vlan except 5\n", " switchport trunk allowed vlan none\n", " switchport trunk allowed vlan 20\n"])
-            body.append(f"interface Te1/1/{peer}\n description to R{peer}.\n{vlans} switchport mode trunk\n"
+            body.append(f"interface Te1/1/{k}\n description to R{peer}{r.choice(['.', '.', f' TenGigabitEthernet1/1/{r.randint(0, 4)}', f' te1/1/{r.randint(0, 4)}'])}\n{vlans} switchport mode trunk\n"
                         + r.choice(["", " switchport trunk native vlan 99\n"]))
         for _ in range(r.randint(1, 5)):
             net = r.choice(["0.0.0.0 0.0.0.0", "10.0.0.0 255.0.0.0", "10.0.1.128 255.255.255.128", "172.16.0.0 255.240.0.0",
@@ -58,7 +58,10 @@ def fuzz(seed):
             body.append(f"ip route {r.choice(['', '', 'vrf RED '])}{net} {hop}\n")
         head, rest = body[:2], body[2:]
         r.shuffle(rest)
-        return (f"r{n}.cfg", ("".join(head + rest) + r.choice(["end\n", ""])).encode())
+        text = "".join(head + rest) + r.choice(["end\n", ""])
+        if r.random() < .25:
+            text = ShowTech.wrap(text.replace("0822455D0A16", "<removed>"))
+        return (f"r{n}.cfg", text.encode())
     fleet = [device(n) for n in range(1, r.randint(2, 5))]
     return fleet, (None if r.random() < .4 else [(n, device(int(n[1]))[1]) for n, _ in fleet[:2]]), r.random() < .5
 
@@ -74,6 +77,7 @@ class Parity(unittest.TestCase):
         cases = [(rd(s.glob("*.cfg")) + rd((s / "fleet").glob("*.cfg")), rd((s / "baseline").glob("*.cfg")), show) for show in (False, True)]
         cases += [([("h.cfg", (ROOT / "tests" / "hardened.cfg").read_bytes())], None, False)]
         cases += [([("t.cfg", (HEAD + b + TAIL).encode())], None, False) for b in FIRES.values()]
+        cases += [(rd(s.glob("*.cfg")), None, False)]
         ok = HEAD + "ip http server\n" + TAIL
         odd = [b"", b"junk\n", b"a\x00b", ok.encode("utf-16"), ok.encode() + b"\xe9", ok.replace("\n", "\r\n").encode(),
                b"hostname x\nfeature telnet\nvlan 1\n", (HEAD + "banner motd ^C\nnever closed\n").encode()]
