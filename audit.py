@@ -26,7 +26,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 SEVERITIES = ["CRITICAL", "HIGH", "MEDIUM", "LOW"]
 CONFIG_SUFFIXES = {".cfg", ".txt", ".conf", ".config", ".log"}
 
@@ -83,6 +83,8 @@ IOS_HINT = rx(
     r"^(hostname|interface|line (con|vty|aux)|ip (route|http|ssh|access-list)|router|"
     r"snmp-server|enable (secret|password)|username|service|aaa|vlan|spanning-tree|logging|access-list) ?"
 )
+SECTION = rx(r"^-{5,} show (.+?) -{5,}$")   # how show tech titles each command
+REMOVED = "<removed>"   # what show tech prints in place of a secret
 NOISE = rx(r"^(Building configuration|Current configuration|Using \d+ out of|ntp clock-period)")
 BANNER = rx(r"^banner (?:motd|login|exec|incoming|prompt-timeout|slip-ppp)\s+(\^C|\S)(.*)$")
 
@@ -111,15 +113,22 @@ def parse(name: str, raw: bytes) -> Config:
     text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", text)
     src = text.split("\n")
 
+    # A show tech is many commands in one file. Read only its running-config, and keep the file's line numbers.
+    heads = [(n, m[1].lower()) for n, s in enumerate(src) if (m := SECTION.match(s.strip()))]
+    start = next((n + 1 for n, cmd in heads if cmd == "running-config"), 0)
+    if len(heads) > 1 and not start:
+        raise InputError("a show tech with no 'show running-config' section, so there is no config to read")
+    stop = next((n for n in range(start, len(src)) if src[n].rstrip() == "end"), len(src)) if start else len(src)
+
     for platform, pattern in UNSUPPORTED:
-        if any(pattern.search(s) for s in src):
+        if any(pattern.search(s) for s in src[start:stop]):
             raise InputError(f"looks like {platform}; this ruleset only covers IOS and IOS-XE")
 
     lines: list[Line] = []
     stack: list[Line] = []
     meta: dict[str, str] = {}
     ended = False
-    i = 0
+    i = start
     while i < len(src):
         num, rawline = i + 1, src[i].expandtabs().rstrip()
         i += 1
@@ -131,6 +140,8 @@ def parse(name: str, raw: bytes) -> Config:
             if m:
                 meta["change" if m[1].startswith("Last") else "nvram"] = m[2]
             continue
+        if start and SECTION.match(stripped):
+            break
         if rawline == "end":
             ended = True
             break
@@ -165,6 +176,10 @@ def parse(name: str, raw: bytes) -> Config:
 
     if any(ln.text.startswith("source template ") for ln in lines):
         warnings.append("interface templates are in use and are not expanded; check ports that use one by hand")
+    gone = sum(REMOVED in ln.text for ln in lines)
+    if gone:
+        warnings.append(f"{gone} line{'s have' if gone > 1 else ' has'} secrets shown as {REMOVED}, as show tech does by default; "
+                        "default, guessable and reused passwords were not checked there")
     host = next((ln.text.split()[1] for ln in lines if re.match(r"hostname \S", ln.text)), None)
     return Config(name, hashlib.sha256(raw).hexdigest(), host or Path(name).stem, lines, warnings,
                   meta.get("change"), meta.get("nvram"))
@@ -245,12 +260,16 @@ def secrets(cfg: Config) -> Iterator[Secret]:
 
 
 def plaintext(s: Secret) -> Optional[str]:
+    if s.value == REMOVED:
+        return None
     return s.value if s.type == "0" else decode_type7(s.value) if s.type == "7" else None
 
 
 def redact(text: str) -> str:
     hit = match_secret(text)
     if hit:
+        if hit[1]["v"] == REMOVED:
+            return text
         start, end = hit[1].span("v")
         return text[:start] + "<redacted>" + text[end:]
     return URL_CREDS.sub(r"\1<redacted>@", FALLBACK.sub(r"\g<pre><redacted>", text))
@@ -501,7 +520,7 @@ def make_finding(rule: dict[str, Any], device: str, file: str, ln: Optional[Line
 def secret_reuse(cfgs: list[Config], rule: dict[str, Any]) -> list[Finding]:
     seen: dict[str, list[tuple[Config, Secret]]] = defaultdict(list)
     for cfg in cfgs:
-        for s in secrets(cfg):
+        for s in (s for s in secrets(cfg) if s.value != REMOVED):
             seen[plaintext(s) or f"{s.type}:{s.value}"].append((cfg, s))
     out = []
     for uses in seen.values():
@@ -711,12 +730,24 @@ def vlan_text(ids: set[int]) -> str:
     return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in runs)
 
 
-def trunk_pairs(cfgs: list[Config]) -> list[tuple[Config, Line, Config, Line]]:
-    """Trunks whose descriptions name each other's hostname, when exactly one port on each side does."""
+def names_port(a: Line, b: Line) -> bool:
+    """Does a's description name b's port? Gi1/0/1 and GigabitEthernet1/0/1 are the same port."""
+    port = re.match(r"interface ([a-z]{2})[a-z-]* ?([0-9/]+)$", b.text.lower())
+    said = (re.findall(r"(?<![a-z0-9])([a-z]{2})[a-z-]* ?([0-9]+(?:/[0-9]+)*)", c.text[12:].lower())
+            for c in a.children if c.text.startswith("description "))
+    return bool(port) and any((port[1], port[2]) in s for s in said)
+
+
+def trunk_pairs(cfgs: list[Config]) -> tuple[list[tuple[Config, Line, Config, Line]], list[tuple[Config, Config, int]]]:
+    """Trunks whose descriptions name each other's hostname, and the ones that cannot be matched port to port.
+
+    Parallel links are matched by the port each description names, then by identical VLAN settings, then by
+    being the only ones left. Never by port order: cabling does not follow it, and a wrong pair is a false finding.
+    """
     names: dict[tuple[str, str], list[tuple[Config, Line]]] = defaultdict(list)
     hosts = {c.hostname.lower(): c for c in cfgs}
     if len(hosts) != len(cfgs):
-        return []
+        return [], []
     for cfg in cfgs:
         for ln in cfg.top:
             if not ln.text.startswith("interface ") or ln.has(r"^shutdown$") or ln.has(r"^channel-group ") \
@@ -728,22 +759,49 @@ def trunk_pairs(cfgs: list[Config]) -> list[tuple[Config, Line, Config, Line]]:
                     words |= {w.strip(".-_") for w in re.findall(r"[a-z0-9_.-]+", c.text[12:].lower())}
             for peer in sorted(words & hosts.keys() - {cfg.hostname.lower()}):
                 names[cfg.hostname.lower(), peer].append((cfg, ln))
-    return [(*ends[0], *names[b, a][0]) for (a, b), ends in sorted(names.items())
-            if a < b and len(ends) == 1 and len(names.get((b, a), [])) == 1]
+    tests = (lambda x, y: names_port(x[1], y[1]) and names_port(y[1], x[1]), lambda x, y: names_port(x[1], y[1]) or names_port(y[1], x[1]),
+             lambda x, y: not trunk_diff(*x, *y))
+    pairs, loose = [], []
+    for (a, b), ends in sorted(names.items()):
+        if a > b or (b, a) not in names:
+            continue
+        left, right, got = list(ends), list(names[b, a]), []
+        for same in tests:
+            for x in list(left):
+                y = next((y for y in right if same(x, y)), None)
+                if y:
+                    got.append((*x, *y))
+                    left.remove(x)
+                    right.remove(y)
+        if len(left) == len(right) == 1:
+            got.append((*left.pop(), *right.pop()))
+        pairs += sorted(got, key=lambda p: p[1].num)
+        if left or right:
+            loose.append((ends[0][0], names[b, a][0][0], max(len(left), len(right))))
+    return pairs, loose
+
+
+def trunk_diff(ca: Config, la: Line, cb: Config, lb: Line) -> str:
+    a, b = vlan_set(la), vlan_set(lb)
+    na, nb = (next((m[1] for c in ln.children if (m := re.match(r"switchport trunk native vlan (\d+)$", c.text))), "1")
+              for ln in (la, lb))
+    diff = [f"only {c.hostname} allows {vlan_text(x)}" for c, x in ((ca, a - b), (cb, b - a)) if x]
+    if na != nb:
+        diff.append(f"native VLAN {na} on {ca.hostname}, {nb} on {cb.hostname}")
+    return "; ".join(diff)
 
 
 def trunk_mismatches(cfgs: list[Config], rule: dict[str, Any]) -> list[Finding]:
     out = []
-    for ca, la, cb, lb in trunk_pairs(cfgs):
-        a, b = vlan_set(la), vlan_set(lb)
-        na, nb = (next((m[1] for c in ln.children if (m := re.match(r"switchport trunk native vlan (\d+)$", c.text))), "1")
-                  for ln in (la, lb))
-        diff = [f"only {c.hostname} allows {vlan_text(x)}" for c, x in ((ca, a - b), (cb, b - a)) if x]
-        if na != nb:
-            diff.append(f"native VLAN {na} on {ca.hostname}, {nb} on {cb.hostname}")
+    pairs, loose = trunk_pairs(cfgs)
+    for ca, cb, n in loose:
+        ca.warnings.append(f"{n} trunk{'s' if n > 1 else ''} between {ca.hostname} and {cb.hostname} could not be matched port to port, "
+                           "so VLANs were not compared; name the far port in each description")
+    for ca, la, cb, lb in pairs:
+        diff = trunk_diff(ca, la, cb, lb)
         if diff:
             ends = " to ".join(f"{c.hostname}:{ln.num} {ln.text.split(' ', 1)[-1]}" for c, ln in ((ca, la), (cb, lb)))
-            out.append(make_finding(rule, "(fleet)", "", None, "; ".join(diff), ends))
+            out.append(make_finding(rule, "(fleet)", "", None, diff, ends))
     return out
 
 
@@ -825,7 +883,7 @@ def render_text(rep: dict[str, Any]) -> str:
     return "\n".join(out) + "\n"
 
 
-def fix_lines(f: dict[str, Any], rule: dict[str, Any]) -> Optional[dict[str, str]]:
+def fix_lines(f: dict[str, Any], rule: dict[str, Any]) -> Optional[dict[str, Any]]:
     """The commands for one finding with their tier, or None when the answer is to investigate."""
     for fix in rule.get("fix", []):
         m = re.search(fix.get("match", "^.*"), f["evidence"], re.I)
@@ -835,7 +893,10 @@ def fix_lines(f: dict[str, Any], rule: dict[str, Any]) -> Optional[dict[str, str
             check, risk = (fix.get(k) or rule.get(k) or "" for k in ("precheck", "risk_note"))
             if "<redacted>" in text:
                 risk = "Secrets are masked, so unmask them to fill this in. " + risk
-            return {"text": text, "tier": rule["fix_tier"], "check": check, "risk": risk}
+            if REMOVED in text:
+                risk = "This capture has its secrets removed, so fill this in from the device. " + risk
+            ready = rule["fix_tier"] == "safe" and "<redacted>" not in text and REMOVED not in text
+            return {"text": text, "tier": rule["fix_tier"], "check": check, "risk": risk, "ready": ready}
     return None
 
 
@@ -853,7 +914,7 @@ def render_fixes(rep: dict[str, Any], doc: dict[str, Any]) -> str:
             if fix is None:
                 where = f"line {f['line']}, " if f["line"] else ""
                 look.append(f"! [{f['severity']}] {f['title']} ({where}{f['rule_id']})")
-            elif fix["tier"] == "safe" and "<redacted>" not in fix["text"]:
+            elif fix["ready"]:
                 safe[fix["text"]] = None
             elif fix["text"] not in done:
                 done.add(fix["text"])
@@ -925,6 +986,8 @@ def build_report(cfgs: list[Config], doc: dict[str, Any], base: Optional[list[Co
             else:
                 if old.hostname != c.hostname:
                     c.warnings.append(f"baseline hostname is {old.hostname}, compared anyway")
+                if any(REMOVED in ln.text for ln in c.lines) != any(REMOVED in ln.text for ln in old.lines):
+                    c.warnings.append(f"only one of this config and its baseline has secrets shown as {REMOVED}, so those lines show as changed")
                 before = {(f.rule_id, f.parent, f.evidence) for f in evaluate(old, doc)}
                 for f in mine:
                     f.new = (f.rule_id, f.parent, f.evidence) not in before

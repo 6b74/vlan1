@@ -6,7 +6,7 @@ const view = $("view"), side = $("side"), log = $("log"), input = $("cmd"), prom
 // view: {text, name} is the command on screen. side: {key, at} is the open finding, by key so renumbering cannot swap it.
 const S = { cfgs: [], base: [], errors: [], report: null, groups: [], acks: new Map(), enabled: false, domainLookup: true,
   view: null, side: null, pending: null, history: [], hpos: 0, pastes: 0, started: Date.now() };
-const SEV = E.SEVERITIES, MAX_FILE = 10 * 1024 * 1024;
+const SEV = E.SEVERITIES, MAX_FILE = 64 * 1024 * 1024;
 
 // ---- output ----------------------------------------------------------------
 // A row is {cls, parts, run}. A part is a string, or {t, c: class, run: command, fill: prompt text, href, title}.
@@ -62,7 +62,7 @@ const short = id => id.replace(/^IOS-/, "");
 const sideGroup = () => S.side && S.groups.find(g => g.key === S.side.key);
 const el = (tag, cls, text, data) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; if (tag === "button") e.type = "button"; Object.assign(e.dataset, data || {}); return e; };
 const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
-const total = c => c.src.length - (c.src[c.src.length - 1] === "" ? 1 : 0);
+const total = c => c.last - c.first + 1;   // of the running-config, which in a show tech is one part of the file
 
 function refresh() {   // everything outside the view: context strip, faceplate, shortcut bar
   promptEl.textContent = prompt();
@@ -176,7 +176,7 @@ const toBytes = text => new TextEncoder().encode(text);
 async function readFiles(list, asBaseline) {
   const items = [];
   for (const f of list) {
-    if (f.size > MAX_FILE) { items.push({ name: f.name, error: "over 10 MB, which is not a running-config" }); continue; }
+    if (f.size > MAX_FILE) { items.push({ name: f.name, error: "over 64 MB, which is more than a running-config or show tech should be" }); continue; }
     try { items.push({ name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) }); }
     catch (e) { items.push({ name: f.name, error: "could not be read; if it is a folder, drop the files inside it" }); }
   }
@@ -218,6 +218,8 @@ function refs(h) {
   if (h.file) { const c = S.cfgs.find(c => c.file === h.file); return c && h.line ? [{ c, n: h.line }] : []; }
   return [...`${h.evidence} ${h.detail || ""}`.matchAll(/(\S+?):(\d+)\b/g)].flatMap(m => { const c = S.cfgs.find(c => c.hostname === m[1]); return c ? [{ c, n: +m[2] }] : []; });
 }
+// Every different command block for a finding. The preview and the copy both use this, so they cannot disagree.
+const groupFixes = g => [...new Map(g.hits.map(h => E.fixLines(h, RULES.get(g.f.rule_id))).filter(Boolean).map(x => [x.text, x])).values()];
 function findingRows(g, at) {
   const f = g.f, all = g.hits.flatMap(refs), focus = all.find(r => at && r.n === at.n && r.c.hostname === at.host) || all[0];
   const next = S.groups.slice(g.n).concat(S.groups.slice(0, g.n - 1)).find(x => !acked(x));
@@ -233,14 +235,17 @@ function findingRows(g, at) {
   }
   if (g.hits.length > 10) rows.push(line(dim(`and ${g.hits.length - 10} more, marked in `), link("the config", `show running-config ${g.device}`)));
   rows.push(line(""), line(bright(f.kind === "lead" ? "Check: " : "Fix: "), f.remediation));
-  const fixes = new Map(g.hits.map(h => E.fixLines(h, RULES.get(f.rule_id))).filter(Boolean).map(x => [x.text, x]));
-  if (fixes.size) {
-    const [fix] = fixes.values(), live = fix.tier === "safe" && !fix.text.includes("<redacted>");
-    if (fix.tier === "safe") rows.push(R("ok", "Tier 1: safe to paste"));
-    else rows.push(R("MEDIUM", "Tier 2: check first"), line(bright("CHECK: "), fix.check), line(bright("RISK: "), fix.risk));
-    rows.push(line(act("copy fix", `copy fix ${g.n}`), dim(live ? "" : "  copies commented out, with the check and risk")));
-    rows.push(...fix.text.split("\n").map(t => R("paste", t)));
-    if (fixes.size > 1) rows.push(line(dim(`and ${fixes.size - 1} more in `), link("the fix list", `show remediation ${g.device}`)));
+  const fixes = groupFixes(g);
+  if (fixes.length) {
+    const live = fixes.every(x => x.ready);
+    rows.push(live ? R("ok", "Tier 1: safe to paste") : R("MEDIUM", "Tier 2: check first"));
+    rows.push(line(act("copy fix", `copy fix ${g.n}`), dim(`${fixes.length > 1 ? `  all ${fixes.length} blocks` : ""}${live ? "" : `${fixes.length > 1 ? "," : " "} copies commented out, with the check and risk`}`)));
+    fixes.slice(0, 10).forEach((x, i) => {
+      const was = fixes[i - 1];
+      if (!live && !(was && was.check === x.check && was.risk === x.risk)) rows.push(line(bright("CHECK: "), x.check), line(bright("RISK: "), x.risk));
+      rows.push(...x.text.split("\n").map(t => R("paste", t)));
+    });
+    if (fixes.length > 10) rows.push(line(dim(`and ${fixes.length - 10} more like these, all included in the copy. `), link("See them all", `show remediation ${g.device}`)));
   }
   const hunts = [...new Map(g.hits.filter(h => h.hunt_for).map(h => [h.hunt_for, h])).values()];
   if (hunts.length) {
@@ -255,7 +260,7 @@ function findingRows(g, at) {
   }
   if (f.mitre.length) rows.push(line(bright("ATT&CK: "), ...f.mitre.flatMap((t, i) => [i ? ", " : "", { t, href: `https://attack.mitre.org/techniques/${t.replace(".", "/")}/` }])));
   if (focus) rows.push(line(""), line(bright(`${focus.c.hostname}, around line ${focus.n} `), act("open full config", `show running-config ${focus.c.hostname} line ${focus.n}`)),
-    ...codeRows(focus.c, Math.max(1, focus.n - 5), Math.min(total(focus.c), focus.n + 7), focus.n, false));
+    ...codeRows(focus.c, Math.max(focus.c.first, focus.n - 5), Math.min(focus.c.last, focus.n + 7), focus.n, false));
   return rows;
 }
 const showFinding = need(args => {
@@ -302,10 +307,10 @@ const showRun = need(args => {
   if (!c) return [err(`% No device named ${args[0]}.`)];
   const rows = [];
   if (S.cfgs.length > 1) rows.push(line(dim("Device: "), ...S.cfgs.flatMap(d => d === c ? [bright(d.hostname), " "] : [act(d.hostname, `show running-config ${d.hostname}`), " "])));
-  rows.push(line(dim(`! ${c.hostname}, ${plural(total(c), "line")}, ${c.lines.length} active. Findings are marked under the line they came from.`)));
+  rows.push(line(dim(`! ${c.hostname}, ${plural(total(c), "line")}, ${c.lines.length} active${c.first > 1 ? `, from line ${c.first} of a show tech` : ""}. Findings are marked under the line they came from.`)));
   const absent = S.groups.filter(g => g.hits.some(h => h.file === c.file && !h.line));
   if (absent.length) rows.push(line(dim("! Expected but not in this config:")), ...absent.map(g => line("!   ", { t: g.f.severity, c: g.f.severity }, " ", link(`#${g.n} ${g.f.title}`, `show finding ${g.n}`))));
-  return rows.concat(codeRows(c, 1, total(c), target, true));
+  return rows.concat(codeRows(c, c.first, c.last, target, true));
 });
 
 const showDrift = need(() => {
@@ -403,9 +408,9 @@ const copyAddresses = need(async ([name]) => {
 const copyFix = need(async ([n]) => {
   const g = pickGroup(n);
   if (!g) return [err("% Usage: copy fix <number>")];
-  const fixes = [...new Map(g.hits.map(h => E.fixLines(h, RULES.get(g.f.rule_id))).filter(Boolean).map(x => [x.text, x])).values()];
+  const fixes = groupFixes(g);
   if (!fixes.length) return [err(`% Finding ${g.n} has no command to copy. It needs a decision first.`)];
-  const live = fixes.every(x => x.tier === "safe" && !x.text.includes("<redacted>")), out = [`! ${g.device}: ${g.f.title} (${g.f.rule_id})`];
+  const live = fixes.every(x => x.ready), out = [`! ${g.device}: ${g.f.title} (${g.f.rule_id})`];
   if (live) out.push("configure terminal", ...fixes.map(x => x.text), "end");
   else {
     let last = "";
@@ -473,7 +478,7 @@ const CMDS = [
   ["copy remediation", "Download the fixes, or add clipboard to copy them", copyFixes, { args: "[device] [clipboard]" }],
   ["copy fix", "Copy one finding's commands to the clipboard", copyFix, { args: "<number>" }],
   ["copy addresses", "Copy a device's IPs for $NETWORK_DEVICES in TONK", copyAddresses, { args: "<device>" }],
-  ["close", "Close the open finding (or press Esc)", () => { S.side = null; redraw(); return []; }],
+  ["close", "Close the open finding (or press Esc, then arrows or j and k to walk the list)", () => { S.side = null; redraw(); return []; }],
   ["enable", "Show secrets in cleartext", () => {
     if (S.enabled) return [];
     S.enabled = true; rebuild(); redraw();
@@ -639,10 +644,32 @@ document.addEventListener("click", e => {
   if (e.target.closest("a")) return;
   const b = e.target.closest("[data-run], [data-fill]");
   if (b && b.dataset.fill) return prefill(b.dataset.fill);
-  if (b && (b.tagName === "BUTTON" || !String(getSelection()))) { exec(b.dataset.run).then(() => { if (!touch) input.focus({ preventScroll: true }); }); return; }
+  if (b && (b.tagName === "BUTTON" || !String(getSelection()))) {
+    const byKey = e.detail === 0 && b.closest(".find");   // Enter on a row: stay in the list
+    exec(b.dataset.run).then(() => { if (byKey && focusRow(b.dataset.run)) return; if (!touch) input.focus({ preventScroll: true }); }); return; }
   if (!b && e.target.closest("main, .console") && e.target !== input && !String(getSelection()) && !touch) input.focus({ preventScroll: true });
 });
-document.addEventListener("keydown", e => { if (e.key === "Escape" && S.side) { e.preventDefault(); S.side = null; redraw(); } });
+// Esc closes a finding, then moves between the prompt and the list. Arrows or j and k walk the list, Enter opens.
+const rowLinks = () => [...view.querySelectorAll(".find[data-run] .link")];
+function focusRow(run) {
+  const all = rowLinks(), b = all.find(x => x.dataset.run === run) || all.find(x => x.closest(".on")) || all[0];
+  if (b) { b.focus({ preventScroll: true }); b.closest(".find").scrollIntoView({ block: "nearest" }); }
+  return !!b;
+}
+document.addEventListener("keydown", e => {
+  if (e.altKey || e.ctrlKey || e.metaKey) return;
+  const all = rowLinks(), i = all.indexOf(document.activeElement);
+  if (e.key === "Escape") {
+    const run = S.side && sideGroup() ? `show finding ${sideGroup().n}` : "";
+    if (S.side) { S.side = null; redraw(); if (focusRow(run)) e.preventDefault(); }
+    else if (i >= 0) { e.preventDefault(); input.focus({ preventScroll: true }); }
+    else if (!input.value && focusRow()) e.preventDefault();
+  } else if (i >= 0 && ["ArrowDown", "ArrowUp", "j", "k"].includes(e.key)) {
+    e.preventDefault();
+    const next = all[i + (e.key === "ArrowDown" || e.key === "j" ? 1 : -1)];
+    if (next) focusRow(next.dataset.run);
+  }
+});
 document.addEventListener("paste", e => {
   const t = e.clipboardData.getData("text");
   if (t.trim().split(/\r?\n/).length < 3) { if (document.activeElement !== input) input.focus(); return; }
@@ -667,7 +694,7 @@ function welcome() {
   show(view, [line(bright("vlan1: where every port ends up when nobody is paying attention.")),
     line("Finds weak credentials, loop risks and signs of tampering in Cisco IOS and IOS-XE configs."),
     line("Configs stay in this tab. The page is blocked from sending anything over the network."),
-    R("drophere", bright(S.cfgs.length ? `${plural(S.cfgs.length, "config")} loaded` : "Drop or paste a running-config here"), S.cfgs.length ? act("show findings", "show findings") : act("choose a file", "load"), ...(S.cfgs.length ? [] : [act("try a sample", "load sample")]),
+    R("drophere", bright(S.cfgs.length ? `${plural(S.cfgs.length, "config")} loaded` : "Drop or paste a running-config or show tech here"), S.cfgs.length ? act("show findings", "show findings") : act("choose a file", "load"), ...(S.cfgs.length ? [] : [act("try a sample", "load sample")]),
       dim("Capture it with terminal length 0, then show running-config, down to the end line.")),
     line(bright("What it checks")),
     ...CHECKS.map(([c, t]) => R("check", link(c, `show rules ${c}`), dim(plural(DATA.rules.rules.filter(r => r.category === c).length, "rule")), t)),
